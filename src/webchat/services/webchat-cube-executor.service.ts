@@ -7,7 +7,142 @@ import { CubeExecutionResult, CubeAnnotation, CubeQuery, CubeTimeDimension } fro
 export class WebchatCubeExecutorService {
   private readonly logger = new Logger('WebchatCubeExecutorService');
 
-  constructor(private readonly aiAgentService: AiAgentService) {}
+  constructor(private readonly aiAgentService: AiAgentService) { }
+
+  /**
+   * Normaliza miembros temporales malformados generados por el LLM (ej. "Oportunidades.createdAtMonth",
+   * "Oportunidades.createdAtQuarter", "Actividades.fechaMonth") convirtiéndolos automáticamente a
+   * `timeDimensions` con su `granularity` válida de Cube.dev y preservando el `dateRange`.
+   */
+  public normalizeTemporalMembers(cubeQuery: CubeQuery | undefined): void {
+    if (!cubeQuery) return;
+
+    const DEFAULT_TIME_DIM: Record<string, string> = {
+      Oportunidades: 'createdAt',
+      Actividades: 'fecha',
+      Tickets: 'fechaApertura',
+      Gastos: 'fecha',
+      Empresas: 'createdAt',
+      Productos: 'createdAt',
+    };
+    const VALID_TIME_FIELDS: Record<string, string[]> = {
+      Oportunidades: ['createdAt', 'estimatedClosureDate'],
+      Actividades: ['fecha'],
+      Tickets: ['fechaApertura', 'fechaCierre', 'stageEnteredAt'],
+      Gastos: ['fecha', 'createdAt'],
+      Empresas: ['createdAt'],
+      Productos: ['createdAt'],
+    };
+    const GRANULARITY_MAP: Record<string, 'year' | 'quarter' | 'month' | 'week' | 'day'> = {
+      year: 'year',
+      years: 'year',
+      anio: 'year',
+      anios: 'year',
+      ano: 'year',
+      quarter: 'quarter',
+      quarters: 'quarter',
+      trimestre: 'quarter',
+      trimestres: 'quarter',
+      month: 'month',
+      months: 'month',
+      mes: 'month',
+      meses: 'month',
+      week: 'week',
+      weeks: 'week',
+      semana: 'week',
+      semanas: 'week',
+      day: 'day',
+      days: 'day',
+      dia: 'day',
+      dias: 'day',
+    };
+
+    const resolveTemporalAlias = (
+      member: string,
+    ): { realDimension: string; granularity: 'year' | 'quarter' | 'month' | 'week' | 'day' } | null => {
+      if (typeof member !== 'string' || !member.includes('.')) return null;
+      const dotIdx = member.indexOf('.');
+      const cube = member.slice(0, dotIdx);
+      const field = member.slice(dotIdx + 1);
+      const validFields = VALID_TIME_FIELDS[cube];
+      if (!validFields) return null;
+
+      // Caso 1: Cubo.month / Cubo.quarter / Cubo.year / Cubo.mes / Cubo.trimestre
+      const directGran = GRANULARITY_MAP[field.toLowerCase()];
+      if (directGran && DEFAULT_TIME_DIM[cube]) {
+        return {
+          realDimension: `${cube}.${DEFAULT_TIME_DIM[cube]}`,
+          granularity: directGran,
+        };
+      }
+
+      // Caso 2: Cubo.<campoTime><Granularity> (ej. createdAtMonth, createdAtQuarter, fechaMonth)
+      for (const vf of validFields) {
+        if (field.toLowerCase().startsWith(vf.toLowerCase()) && field.length > vf.length) {
+          const suffix = field.slice(vf.length).replace(/^[._-]+/, '').toLowerCase();
+          const mappedGran = GRANULARITY_MAP[suffix];
+          if (mappedGran) {
+            return {
+              realDimension: `${cube}.${vf}`,
+              granularity: mappedGran,
+            };
+          }
+        }
+      }
+
+      return null;
+    };
+
+    const ensureTimeDimension = (
+      realDimension: string,
+      granularity: 'year' | 'quarter' | 'month' | 'week' | 'day',
+    ) => {
+      if (!Array.isArray(cubeQuery.timeDimensions)) {
+        cubeQuery.timeDimensions = [];
+      }
+      const existing = cubeQuery.timeDimensions.find(td => td && td.dimension === realDimension);
+      if (existing) {
+        if (!existing.granularity) {
+          existing.granularity = granularity;
+        }
+      } else {
+        cubeQuery.timeDimensions.push({ dimension: realDimension, granularity });
+      }
+    };
+
+    const rewrittenMap = new Map<string, string>();
+
+    if (Array.isArray(cubeQuery.dimensions)) {
+      const cleanedDims: string[] = [];
+      for (const dim of cubeQuery.dimensions) {
+        const resolved = resolveTemporalAlias(dim);
+        if (resolved) {
+          ensureTimeDimension(resolved.realDimension, resolved.granularity);
+          rewrittenMap.set(dim, resolved.realDimension);
+          this.logger.log(
+            `[Cube Executor - Temporal Auto-Repair] Dimensión "${dim}" convertida a timeDimensions (${resolved.realDimension}, granularity=${resolved.granularity})`,
+          );
+        } else {
+          cleanedDims.push(dim);
+        }
+      }
+      cubeQuery.dimensions = cleanedDims;
+    }
+
+    if (cubeQuery.order && rewrittenMap.size > 0) {
+      if (Array.isArray(cubeQuery.order)) {
+        cubeQuery.order = cubeQuery.order.map(
+          ([k, dir]): [string, 'asc' | 'desc'] => [rewrittenMap.get(k) || k, dir],
+        );
+      } else if (typeof cubeQuery.order === 'object') {
+        const newOrder: Record<string, 'asc' | 'desc'> = {};
+        for (const [k, dir] of Object.entries(cubeQuery.order)) {
+          newOrder[rewrittenMap.get(k) || k] = dir;
+        }
+        cubeQuery.order = newOrder;
+      }
+    }
+  }
 
   /**
    * Ejecuta una query individual contra la REST API de la Capa Semántica (Cube.dev).
@@ -18,12 +153,18 @@ export class WebchatCubeExecutorService {
     const tenantSchema = TenantContextService.getTenantSchema() || 'public';
 
     try {
+      this.normalizeTemporalMembers(cubeQuery);
+
       let orderFormatted = this.sanitizeOrder(cubeQuery.order);
 
       const queryPayload: any = {};
       if (cubeQuery.measures && cubeQuery.measures.length > 0) {
         queryPayload.measures = cubeQuery.measures;
       }
+      const hasTimeGranularity =
+        Array.isArray(cubeQuery.timeDimensions) &&
+        cubeQuery.timeDimensions.some(td => Boolean(td && td.granularity));
+
       if (cubeQuery.dimensions && cubeQuery.dimensions.length > 0) {
         let dims = [...cubeQuery.dimensions];
 
@@ -39,8 +180,7 @@ export class WebchatCubeExecutorService {
             lower.includes('.ticketnumber') ||
             lower.includes('.folio') ||
             lower.includes('.concepto') ||
-            lower.includes('.fecha') ||
-            lower.includes('.createdat')
+            (!hasTimeGranularity && (lower.includes('.fecha') || lower.includes('.createdat')))
           );
         });
 
@@ -87,9 +227,16 @@ export class WebchatCubeExecutorService {
         //   en su lugar, reescribimos el orden hacia la medida principal de la agregación.
         if (orderFormatted) {
           const validOrder: Array<[string, 'asc' | 'desc']> = [];
+          const timeDimsSet = new Set(
+            (cubeQuery.timeDimensions || []).filter(td => td?.dimension && td?.granularity).map(td => td.dimension),
+          );
           for (const [orderMember, orderDir] of orderFormatted) {
             if (typeof orderMember === 'string' && orderMember.includes('.')) {
-              if (filteredDims.includes(orderMember) || (queryPayload.measures && queryPayload.measures.includes(orderMember))) {
+              if (
+                filteredDims.includes(orderMember) ||
+                timeDimsSet.has(orderMember) ||
+                (queryPayload.measures && queryPayload.measures.includes(orderMember))
+              ) {
                 validOrder.push([orderMember, orderDir]);
               } else if (isDetailQuery) {
                 filteredDims.push(orderMember);
@@ -247,9 +394,25 @@ export class WebchatCubeExecutorService {
       } else {
         const errText = await response.text();
         this.logger.error(`[Cube Executor - Error] Status ${response.status}: ${errText}`);
+        return {
+          data: [],
+          error: {
+            status: response.status,
+            message: errText,
+            isSchemaError: response.status === 400,
+          },
+        };
       }
     } catch (error: any) {
       this.logger.error(`[Cube Executor - Conexión Fallida] ${error.message}`);
+      return {
+        data: [],
+        error: {
+          status: 503,
+          message: error.message || 'Error de conexión con Cube.dev',
+          isSchemaError: false,
+        },
+      };
     }
 
     return { data: [] };
@@ -548,7 +711,7 @@ export class WebchatCubeExecutorService {
 
     // 4. Expresiones dinámicas de días en el pasado (ej: "hace 2 días", "hace dos días", "hace 3 días", "3 days ago", "-2 days")
     const nDaysAgoMatch = normalized.match(/^(?:hace|-)\s*([a-záéíóú0-9]+)\s*(?:d[ií]as?|days?)(?:\s*ago)?$/i) ||
-                          normalized.match(/^([a-záéíóú0-9]+)\s*(?:d[ií]as?|days?)\s*ago$/i);
+      normalized.match(/^([a-záéíóú0-9]+)\s*(?:d[ií]as?|days?)\s*ago$/i);
     if (nDaysAgoMatch) {
       const n = this.parseNumberOrWord(nDaysAgoMatch[1]);
       if (n !== null) {
@@ -597,7 +760,7 @@ export class WebchatCubeExecutorService {
 
     // 6.2 "hace N semanas" (ej: "hace 2 semanas", "hace dos semanas", "hace una semana") -> Rango semana lunes a domingo
     const nWeeksAgoMatch = normalized.match(/^(?:hace|-)\s*([a-záéíóú0-9]+)\s*semanas?(?:\s*ago)?$/i) ||
-                           normalized.match(/^([a-záéíóú0-9]+)\s*weeks?\s*ago$/i);
+      normalized.match(/^([a-záéíóú0-9]+)\s*weeks?\s*ago$/i);
     if (nWeeksAgoMatch) {
       const n = this.parseNumberOrWord(nWeeksAgoMatch[1]);
       if (n !== null) {
@@ -611,7 +774,7 @@ export class WebchatCubeExecutorService {
 
     // 6.3 Semanas dinámicas en el futuro: "en N semanas", "dentro de N semanas", "in N weeks"
     const inNWeeksMatch = normalized.match(/^(?:dentro\s+de|en|\+)\s*([a-záéíóú0-9]+)\s*semanas?$/i) ||
-                          normalized.match(/^in\s+([a-záéíóú0-9]+)\s*weeks?$/i);
+      normalized.match(/^in\s+([a-záéíóú0-9]+)\s*weeks?$/i);
     if (inNWeeksMatch) {
       const n = this.parseNumberOrWord(inNWeeksMatch[1]);
       if (n !== null) {
@@ -655,7 +818,7 @@ export class WebchatCubeExecutorService {
 
     // 7.2 "hace N meses" (ej: "hace un mes", "hace dos meses", "hace 3 meses") -> Mes calendario completo
     const nMonthsAgoMatch = normalized.match(/^(?:hace|-)\s*([a-záéíóú0-9]+)\s*mes(?:es)?(?:\s*ago)?$/i) ||
-                            normalized.match(/^([a-záéíóú0-9]+)\s*months?\s*ago$/i);
+      normalized.match(/^([a-záéíóú0-9]+)\s*months?\s*ago$/i);
     if (nMonthsAgoMatch) {
       const n = this.parseNumberOrWord(nMonthsAgoMatch[1]);
       if (n !== null) {
@@ -670,7 +833,7 @@ export class WebchatCubeExecutorService {
 
     // 7.3 Meses dinámicos en el futuro: "en N meses", "dentro de N meses", "in N months"
     const inNMonthsMatch = normalized.match(/^(?:dentro\s+de|en|\+)\s*([a-záéíóú0-9]+)\s*mes(?:es)?$/i) ||
-                           normalized.match(/^in\s+([a-záéíóú0-9]+)\s*months?$/i);
+      normalized.match(/^in\s+([a-záéíóú0-9]+)\s*months?$/i);
     if (inNMonthsMatch) {
       const n = this.parseNumberOrWord(inNMonthsMatch[1]);
       if (n !== null) {
@@ -699,7 +862,7 @@ export class WebchatCubeExecutorService {
 
     // 8.1 "hace N años" (ej: "hace un año", "hace 2 años", "hace dos años") -> Año calendario completo
     const nYearsAgoMatch = normalized.match(/^(?:hace|-)\s*([a-záéíóú0-9]+)\s*a[ñn]os?(?:\s*ago)?$/i) ||
-                           normalized.match(/^([a-záéíóú0-9]+)\s*years?\s*ago$/i);
+      normalized.match(/^([a-záéíóú0-9]+)\s*years?\s*ago$/i);
     if (nYearsAgoMatch) {
       const n = this.parseNumberOrWord(nYearsAgoMatch[1]);
       if (n !== null) {
@@ -710,7 +873,7 @@ export class WebchatCubeExecutorService {
 
     // 8.2 Años dinámicos en el futuro: "en N años", "dentro de N años", "in N years"
     const inNYearsMatch = normalized.match(/^(?:dentro\s+de|en|\+)\s*([a-záéíóú0-9]+)\s*a[ñn]os?$/i) ||
-                          normalized.match(/^in\s+([a-záéíóú0-9]+)\s*years?$/i);
+      normalized.match(/^in\s+([a-záéíóú0-9]+)\s*years?$/i);
     if (inNYearsMatch) {
       const n = this.parseNumberOrWord(inNYearsMatch[1]);
       if (n !== null) {
@@ -835,6 +998,71 @@ export class WebchatCubeExecutorService {
       normalized === 'next year'
     ) {
       return [`${year + 1}-01-01`, `${year + 1}-12-31`];
+    }
+
+    // 13.5 Años específicos ("2026", "año 2026", "en 2026", "del 2026"), trimestres ("Q1 2026", "primer trimestre 2026") y mes-año ("noviembre 2026", "2026-11")
+    const specificYearMatch = normalized.match(/^(?:(?:el\s+)?a[ñn]o\s+|en\s+(?:el\s+)?|del\s+)?(19\d{2}|20\d{2})$/i);
+    if (specificYearMatch) {
+      const targetYear = specificYearMatch[1];
+      return [`${targetYear}-01-01`, `${targetYear}-12-31`];
+    }
+
+    const quarterMatch =
+      normalized.match(/^(?:(?:el\s+)?q([1-4])|(?:el\s+)?([1-4])(?:er|do|to|º|°)?\s*trimestre)(?:\s+(?:de|del)\s+|\s+)?(19\d{2}|20\d{2})?$/i) ||
+      normalized.match(/^(19\d{2}|20\d{2})\s*[-\s]?q([1-4])$/i);
+    if (quarterMatch) {
+      let qNum: number | null = null;
+      let qYear = year;
+      if (/^\d{4}/.test(normalized)) {
+        qYear = parseInt(quarterMatch[1], 10);
+        qNum = parseInt(quarterMatch[2], 10);
+      } else {
+        qNum = parseInt(quarterMatch[1] || quarterMatch[2], 10);
+        if (quarterMatch[3]) qYear = parseInt(quarterMatch[3], 10);
+      }
+      if (qNum && qNum >= 1 && qNum <= 4) {
+        const startMonth = (qNum - 1) * 3 + 1;
+        const endMonth = qNum * 3;
+        const lastDay = new Date(Date.UTC(qYear, endMonth, 0)).getUTCDate();
+        return [`${qYear}-${pad(startMonth)}-01`, `${qYear}-${pad(endMonth)}-${pad(lastDay)}`];
+      }
+    }
+
+    const ordinalQuarterWords: Record<string, number> = {
+      primer: 1, primero: 1, segundo: 2, tercer: 3, tercero: 3, cuarto: 4,
+    };
+    const textQuarterMatch = normalized.match(/^(?:el\s+)?(primer|primero|segundo|tercer|tercero|cuarto)\s+trimestre(?:\s+(?:de|del)\s+|\s+)?(19\d{2}|20\d{2})?$/i);
+    if (textQuarterMatch) {
+      const qNum = ordinalQuarterWords[textQuarterMatch[1].toLowerCase()];
+      const qYear = textQuarterMatch[2] ? parseInt(textQuarterMatch[2], 10) : year;
+      if (qNum) {
+        const startMonth = (qNum - 1) * 3 + 1;
+        const endMonth = qNum * 3;
+        const lastDay = new Date(Date.UTC(qYear, endMonth, 0)).getUTCDate();
+        return [`${qYear}-${pad(startMonth)}-01`, `${qYear}-${pad(endMonth)}-${pad(lastDay)}`];
+      }
+    }
+
+    const MESES_RANGE_MAP: Record<string, number> = {
+      enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6,
+      julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12,
+      january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+      july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
+    };
+    const monthYearMatch = normalized.match(/^(?:mes\s+de\s+)?([a-zñ]+)(?:\s+(?:de|del)\s+|\s+)(19\d{2}|20\d{2})$/i);
+    if (monthYearMatch && MESES_RANGE_MAP[monthYearMatch[1]]) {
+      const mNum = MESES_RANGE_MAP[monthYearMatch[1]];
+      const mYear = parseInt(monthYearMatch[2], 10);
+      const lastDay = new Date(Date.UTC(mYear, mNum, 0)).getUTCDate();
+      return [`${mYear}-${pad(mNum)}-01`, `${mYear}-${pad(mNum)}-${pad(lastDay)}`];
+    }
+
+    const isoYearMonthMatch = normalized.match(/^(19\d{2}|20\d{2})[-/](0?[1-9]|1[0-2])$/);
+    if (isoYearMonthMatch) {
+      const mYear = parseInt(isoYearMonthMatch[1], 10);
+      const mNum = parseInt(isoYearMonthMatch[2], 10);
+      const lastDay = new Date(Date.UTC(mYear, mNum, 0)).getUTCDate();
+      return [`${mYear}-${pad(mNum)}-01`, `${mYear}-${pad(mNum)}-${pad(lastDay)}`];
     }
 
     // 14. Fechas exactas individuales o textuales (ej: "2026-08-25", "25/08/2026", "25 de agosto")

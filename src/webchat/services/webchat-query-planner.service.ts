@@ -181,25 +181,53 @@ export class WebchatQueryPlannerService {
     if (/^(hola|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|gracias|adi[oó]s|cancelar|olv[ií]dalo)\b/i.test(q)) {
       return true;
     }
-    return /\b(cu[aá]nt[oa]s?|qu[eé]\s+clientes|qu[eé]\s+empresas|qu[eé]\s+productos|cat[aá]logo\s+de\s+productos|lista\s+de|mu[eé]strame|dame\s+los|top\s+\d+|ventas\s+de|oportunidades\s+de|tickets\s+de|actividades\s+de|gastos\s+de|pipeline)\b/i.test(q);
+    return /\b(cu[aá]nt[oa]s?|qu[eé]\s+clientes|qu[eé]\s+empresas|qu[eé]\s+productos|qu[eé]\s+mes|cu[aá]les\s+(?:son\s+los\s+)?meses|cat[aá]logo\s+de\s+productos|lista\s+de|mu[eé]strame|dame\s+los|top\s+\d+|ventas\s+de|oportunidades\s+de|tickets\s+de|actividades\s+de|gastos\s+de|pipeline|crecimiento|proyecci[oó]n|repartir|cada\s+q|por\s+mes)\b/i.test(q);
   }
 
   /**
    * Determina de forma determinista si la consulta menciona explícitamente un módulo CRM,
-   * una etapa/estado o una métrica analítica (para evitar que el Router la degrade a VAGUE_SEARCH).
+   * una etapa/estado o una métrica/dimensión analítica (para evitar que el Router la degrade a VAGUE_SEARCH).
    */
   isExplicitDomainOrAnalyticalQuery(text: string): boolean {
     if (!text || typeof text !== 'string') return false;
     const raw = text.trim();
     if (raw.includes('?') || raw.includes('¿')) return true;
 
-    const norm = raw
+    return this.hasExplicitDomainOrMathKeyword(raw);
+  }
+
+  hasExplicitDomainOrMathKeyword(text: string): boolean {
+    if (!text || typeof text !== 'string') return false;
+    const norm = text
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '');
 
-    return /\b(oportunidad|oportunidades|venta|ventas|vendido|vendi|pipeline|cotizacion|cotizaciones|cotizado|ticket|tickets|incidencia|incidencias|soporte|folio|cliente|clientes|contacto|contactos|empresa|empresas|cuentas|actividad|actividades|agenda|reunion|reuniones|llamada|llamadas|cita|citas|gasto|gastos|gastado|viatico|viaticos|reembolso|reembolsos|producto|productos|catalogo|usuario|usuarios|asesor|asesores|ejecutivo|ejecutivos|etapa|etapas|abierta|abiertas|abierto|abiertos|ganada|ganadas|ganado|ganados|perdida|perdidas|perdido|perdidos|cerrada|cerradas|cerrado|cerrados|resuelto|resueltos|resuelta|resueltas|cuanto|cuantos|cuanta|cuantas|total|suma|promedio|monto|montos|precio|precios|costo|costos|top|lista|listado|muestrame|dame|reporte|resumen|comparativa|ingresos|ingreso|dashboard|grafica)\b/.test(
+    return /\b(oportunidad|oportunidades|venta|ventas|vendido|vendi|pipeline|cotizacion|cotizaciones|cotizado|ticket|tickets|incidencia|incidencias|soporte|folio|cliente|clientes|contacto|contactos|empresa|empresas|cuentas|actividad|actividades|agenda|reunion|reuniones|llamada|llamadas|cita|citas|gasto|gastos|gastado|viatico|viaticos|reembolso|reembolsos|producto|productos|catalogo|usuario|usuarios|asesor|asesores|ejecutivo|ejecutivos|etapa|etapas|abierta|abiertas|abierto|abiertos|ganada|ganadas|ganado|ganados|perdida|perdidas|perdido|perdidos|cerrada|cerradas|cerrado|cerrados|resuelto|resueltos|resuelta|resueltas|cuanto|cuantos|cuanta|cuantas|total|suma|promedio|monto|montos|precio|precios|costo|costos|top|lista|listado|muestrame|dame|reporte|resumen|comparativa|ingresos|ingreso|dashboard|grafica|mes|meses|trimestre|trimestres|quarter|q1|q2|q3|q4|crecimiento|proyeccion|repartir|reparten|distribuir|distribucion|dividido|porcentaje|agregue|di\s+de\s+alta)\b/.test(
       norm,
+    );
+  }
+
+  /**
+   * Determina de forma determinista si la consulta requiere cálculos o síntesis post-Cube
+   * (crecimiento %, proyecciones a futuro, reparto proporcional por Q o mes, o fórmulas en plantilla).
+   */
+  shouldUsePostCalculation(question: string, plan?: CubeQueryPlan): boolean {
+    if (plan?.requiresPostCalculation) return true;
+    if (plan?.responseTemplate && /\{[^}]*[+\-*/%][^}]*\}/.test(plan.responseTemplate)) {
+      return true;
+    }
+
+    const norm = (question || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    return (
+      /%/.test(norm) ||
+      /\b(crecimiento|proyecci[oó]n|proyectar|espero|deber[ií]amos|tendr[ií]amos|repartir|reparten|repartirian|distribuir|distribucion|dividid[oa]\s+en|cada\s+q|por\s+trimestre|proporcional(?:mente)?|porcentaje|segun\s+(?:el\s+)?(?:comportamiento|volumen|historico))\b/.test(
+        norm,
+      )
     );
   }
 
@@ -349,7 +377,7 @@ export class WebchatQueryPlannerService {
         }
       }
 
-      let domain: WebchatDomain = parsed.domain || this.inferDomainFromQuestion(question);
+      let domain: WebchatDomain = parsed.domain || this.inferDomainFromQuestion(question, conversationHistory);
       let intent = parsed.intent || (domain === 'CONVERSATIONAL' ? 'CONVERSATIONAL' : (domain === 'ACTION_EXECUTION' ? 'ACTION_EXECUTION' : 'ANALYTICAL'));
       let canonicalSearchTerm: string | undefined = parsed.canonicalSearchTerm;
 
@@ -397,11 +425,21 @@ export class WebchatQueryPlannerService {
         domain =
           parsed.domain && parsed.domain !== 'VAGUE_SEARCH' && parsed.domain !== 'CONVERSATIONAL'
             ? parsed.domain
-            : this.inferDomainFromQuestion(question);
+            : this.inferDomainFromQuestion(question, conversationHistory);
         intent = 'ANALYTICAL';
         canonicalSearchTerm = undefined;
         this.logger.log(
           `[QueryPlanner - Router Guard] VAGUE_SEARCH reclasificado a ${domain}/${intent} para consulta de dominio CRM: "${question}"`,
+        );
+      } else if (
+        (domain === 'CONVERSATIONAL' || intent === 'CONVERSATIONAL') &&
+        this.hasExplicitDomainOrMathKeyword(normalizedQuestion) &&
+        !/^(hola|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|gracias|adi[oó]s)\b/i.test(normalizedQuestion.trim())
+      ) {
+        domain = this.inferDomainFromQuestion(question, conversationHistory);
+        intent = 'ANALYTICAL';
+        this.logger.log(
+          `[QueryPlanner - Router Guard] CONVERSATIONAL reclasificado a ${domain}/ANALYTICAL para consulta analítica/seguimiento: "${question}"`,
         );
       }
 
@@ -446,7 +484,7 @@ export class WebchatQueryPlannerService {
         };
       }
 
-      const inferredDomain = this.inferDomainFromQuestion(question);
+      const inferredDomain = this.inferDomainFromQuestion(question, conversationHistory);
       const isAction = inferredDomain === 'ACTION_EXECUTION';
       let actionPlan = null;
       if (isAction) {
@@ -471,9 +509,13 @@ export class WebchatQueryPlannerService {
   }
 
   /**
-   * Infiere el dominio adecuado a partir de palabras clave en caso de fallo de JSON en el Router.
+   * Infiere el dominio adecuado a partir de palabras clave (y del historial en seguimientos cortos)
+   * en caso de fallo de JSON en el Router.
    */
-  inferDomainFromQuestion(question: string): WebchatDomain {
+  inferDomainFromQuestion(
+    question: string,
+    conversationHistory?: ConversationHistoryMessage[],
+  ): WebchatDomain {
     const q = (question || '').toLowerCase().trim();
 
     // Verbos de acción imperativos o comandos de alta rápida ("nuevo producto", "nuevo cliente", etc.)
@@ -497,6 +539,21 @@ export class WebchatQueryPlannerService {
     if (q.includes('producto') || q.includes('precio') || q.includes('catálogo') || q.includes('catalogo')) {
       return 'PRODUCTOS';
     }
+    if (q.includes('oportunidad') || q.includes('venta') || q.includes('pipeline') || q.includes('cotizac')) {
+      return 'OPORTUNIDADES';
+    }
+
+    // Si es una pregunta de seguimiento temporal/proyección sin entidad explícita, heredar dominio del historial reciente
+    if (conversationHistory && conversationHistory.length > 0 && this.hasExplicitDomainOrMathKeyword(q)) {
+      for (let i = conversationHistory.length - 1; i >= 0; i--) {
+        const msg = conversationHistory[i]?.content?.toLowerCase() || '';
+        if (msg.includes('ticket') || msg.includes('incidencia')) return 'TICKETS';
+        if (msg.includes('gasto') || msg.includes('viático') || msg.includes('viatico')) return 'GASTOS';
+        if (msg.includes('actividad') || msg.includes('agenda')) return 'ACTIVIDADES';
+        if (msg.includes('oportunidad') || msg.includes('pipeline') || msg.includes('venta')) return 'OPORTUNIDADES';
+      }
+    }
+
     if (q.includes('hola') || q.includes('buenos') || q.includes('buenas') || q.includes('ayuda') || q.includes('quién eres') || q.includes('gracias')) {
       return 'CONVERSATIONAL';
     }
@@ -1055,7 +1112,12 @@ export class WebchatQueryPlannerService {
   parsePlanFromLlm(
     rawLlmResponse: string,
     question: string,
-    options?: { activeOpportunityStages?: Array<{ name: string; stageType: number }> },
+    options?: {
+      activeOpportunityStages?: Array<{ name: string; stageType: number }>;
+      userId?: string;
+      domain?: WebchatDomain;
+      conversationHistory?: ConversationHistoryMessage[];
+    },
   ): CubeQueryPlan {
     const sanitized = this.aiAgentService.sanitizeJsonOutput(rawLlmResponse);
 
@@ -1075,6 +1137,10 @@ export class WebchatQueryPlannerService {
         plan.canonicalSearchTerm = plan.canonicalSearchTerm || question.trim();
       }
 
+      if (this.shouldUsePostCalculation(question, plan)) {
+        plan.requiresPostCalculation = true;
+      }
+
       return plan;
     } catch (parseErr) {
       this.logger.warn(`[QueryPlanner] No se pudo parsear JSON directo del LLM. Aplicando recuperación.`);
@@ -1084,13 +1150,16 @@ export class WebchatQueryPlannerService {
         const jsonMatch = rawLlmResponse.match(/\{[\s\S]*\}/);
         if (jsonMatch) {
           const cleaned = this.aiAgentService.sanitizeJsonOutput(jsonMatch[0]);
-          const recoveredPlan = JSON.parse(cleaned);
+          const recoveredPlan: CubeQueryPlan = JSON.parse(cleaned);
           if (recoveredPlan && (recoveredPlan.cubeQuery || recoveredPlan.cubeQueries || recoveredPlan.intent)) {
             if (recoveredPlan.intent === 'VAGUE_SEARCH' && this.isExplicitDomainOrAnalyticalQuery(question)) {
               recoveredPlan.intent = 'ANALYTICAL';
               if (recoveredPlan.canonicalSearchTerm && this.isExplicitDomainOrAnalyticalQuery(recoveredPlan.canonicalSearchTerm)) {
                 delete recoveredPlan.canonicalSearchTerm;
               }
+            }
+            if (this.shouldUsePostCalculation(question, recoveredPlan)) {
+              recoveredPlan.requiresPostCalculation = true;
             }
             return recoveredPlan;
           }
@@ -1120,7 +1189,11 @@ export class WebchatQueryPlannerService {
         };
       }
 
-      const domainFallback = this.buildDomainFallbackPlan(this.inferDomainFromQuestion(question), question, options);
+      const domainFallback = this.buildDomainFallbackPlan(
+        options?.domain || this.inferDomainFromQuestion(question, options?.conversationHistory),
+        question,
+        options,
+      );
       if (domainFallback) {
         return domainFallback;
       }
@@ -1140,7 +1213,10 @@ export class WebchatQueryPlannerService {
   buildDomainFallbackPlan(
     domain: WebchatDomain | undefined,
     question: string,
-    options?: { activeOpportunityStages?: Array<{ name: string; stageType: number }> },
+    options?: {
+      activeOpportunityStages?: Array<{ name: string; stageType: number }>;
+      userId?: string;
+    },
   ): CubeQueryPlan | null {
     const qNorm = (question || '')
       .toLowerCase()
@@ -1151,7 +1227,67 @@ export class WebchatQueryPlannerService {
       ? domain
       : this.inferDomainFromQuestion(question);
 
-    if (effectiveDomain === 'OPORTUNIDADES' || /\b(oportunidad|oportunidades|venta|ventas|pipeline|cotizacion|cotizaciones)\b/.test(qNorm)) {
+    const yearMatch = qNorm.match(/\b(20\d{2})\b/);
+    const explicitYear = yearMatch && !/\b(?:2027|2028|2029|2030)\b/.test(yearMatch[1])
+      ? yearMatch[1]
+      : (qNorm.includes('2026') ? '2026' : undefined);
+    const asksQuarter = /\b(q|qs|trimestre|trimestres)\b/.test(qNorm);
+    const asksMonth = /\b(mes|meses|mensual)\b/.test(qNorm);
+    const asksProjection = this.shouldUsePostCalculation(question);
+    const isPersonal = /\b(mi|mis|yo|tengo|tuve|di(?:\s+de\s+alta|\s+mas|\s+menos)?|agregue|cree|registre|subi|cargue|genere|vendi|gane)\b/.test(qNorm);
+
+    if (
+      effectiveDomain === 'OPORTUNIDADES' ||
+      /\b(oportunidad|oportunidades|venta|ventas|pipeline|cotizacion|cotizaciones)\b/.test(qNorm) ||
+      asksQuarter ||
+      asksMonth ||
+      asksProjection
+    ) {
+      const filters: any[] = [{ member: 'Oportunidades.archived', operator: 'equals', values: ['false'] }];
+      if (isPersonal && options?.userId) {
+        filters.push({ member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [options.userId] });
+      }
+
+      // Respaldo determinista para agregaciones temporales, rankings mensuales/trimestrales o proyecciones
+      if (asksQuarter || asksMonth || asksProjection || /\b(cuantas|numero\s+de|conteo)\b/.test(qNorm)) {
+        const granularity: 'quarter' | 'month' | undefined = asksQuarter ? 'quarter' : (asksMonth ? 'month' : undefined);
+        const timeDim: any = { dimension: 'Oportunidades.createdAt' };
+        if (granularity) timeDim.granularity = granularity;
+        if (explicitYear) {
+          timeDim.dateRange = [`${explicitYear}-01-01`, `${explicitYear}-12-31`];
+        } else if (asksProjection && !granularity) {
+          // Si no se especificó año pero pide proyección sobre año previo en texto
+          const anyYear = qNorm.match(/\b(202[0-6])\b/);
+          if (anyYear) {
+            timeDim.dateRange = [`${anyYear[1]}-01-01`, `${anyYear[1]}-12-31`];
+          }
+        }
+
+        const asksAmount = /\b(monto|vendido|ventas|dinero|ingresos|cotizado)\b/.test(qNorm);
+        const measure = asksAmount ? 'Oportunidades.montoTotalMxnSum' : 'Oportunidades.count';
+        const isRankingMax = /\b(mas|mayor|top|mejores)\b/.test(qNorm) && !asksProjection;
+
+        return {
+          intent: 'ANALYTICAL',
+          detectedEntity: 'Oportunidades',
+          thought: 'Recuperación heurística para consulta analítica temporal de oportunidades.',
+          cubeQuery: {
+            measures: [measure],
+            filters,
+            ...(timeDim.granularity || timeDim.dateRange ? { timeDimensions: [timeDim] } : {}),
+            ...(granularity ? { order: { [isRankingMax ? measure : 'Oportunidades.createdAt']: isRankingMax ? 'desc' : 'asc' } } : {}),
+          },
+          requiresPostCalculation: asksProjection,
+          responseTemplate: asksProjection
+            ? 'Resultado base encontrado ({Oportunidades.count}):'
+            : granularity === 'quarter'
+            ? 'Distribución trimestral de oportunidades:'
+            : granularity === 'month'
+            ? 'Distribución mensual de oportunidades:'
+            : `Total de oportunidades: {${measure}}.`,
+        };
+      }
+
       const oppDims = [
         'Oportunidades.nombreProyecto',
         'Oportunidades.descripcion',
@@ -1161,7 +1297,6 @@ export class WebchatQueryPlannerService {
         'Oportunidades.moneda',
         'Etapas.nombre',
       ];
-      const filters: any[] = [{ member: 'Oportunidades.archived', operator: 'equals', values: ['false'] }];
 
       const stages = options?.activeOpportunityStages || [];
       const sortedStages = [...stages].sort((a, b) => b.name.length - a.name.length);

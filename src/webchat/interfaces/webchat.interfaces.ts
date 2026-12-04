@@ -72,6 +72,13 @@ export interface RouterClassification {
   dashboardRedirect?: DashboardRedirect | null;
 }
 
+export interface CubeCalculationSpec {
+  type?: 'growth' | 'distribution' | 'ranking' | 'comparison' | 'custom';
+  targetValue?: number;
+  growthRate?: number;
+  note?: string;
+}
+
 export interface CubeQueryPlan {
   thought?: string;
   intent?: 'VAGUE_SEARCH' | 'SPECIFIC_ENTITY' | 'ANALYTICAL' | 'CONVERSATIONAL' | 'ACTION_EXECUTION';
@@ -82,6 +89,8 @@ export interface CubeQueryPlan {
   actionPlan?: WebchatActionPlan | null;
   responseTemplate?: string;
   dashboardRedirect?: DashboardRedirect | null;
+  requiresPostCalculation?: boolean;
+  calculationSpec?: CubeCalculationSpec | null;
 }
 
 export interface CubeAnnotationMember {
@@ -99,9 +108,16 @@ export interface CubeAnnotation {
   timeDimensions?: Record<string, CubeAnnotationMember>;
 }
 
+export interface CubeExecutionError {
+  status: number;
+  message: string;
+  isSchemaError?: boolean;
+}
+
 export interface CubeExecutionResult {
   data: Record<string, any>[];
   annotation?: CubeAnnotation;
+  error?: CubeExecutionError;
 }
 
 export interface WebchatResponse {

@@ -17,28 +17,31 @@ export class WebchatPromptBuilderService {
 [REGLAS]
 1. Responde SIEMPRE un único JSON válido.
 2. "CONVERSATIONAL": intent/domain "CONVERSATIONAL" y "responseTemplate".
-3. "VAGUE_SEARCH": ÚNICAMENTE para nombres propios aislados (ej. "Acme", "Juan Pérez") SIN palabras de módulos CRM ("oportunidades", "tickets", "clientes", "empresas", "actividades", "gastos", "productos", "etapa", "ventas", "pipeline"). Si menciona un módulo o etapa del CRM aunque no tenga verbo (ej. "oportunidades en prospecto", "tickets abiertos"), usa "ANALYTICAL" con su dominio correspondiente.
-4. "ACTION_EXECUTION": intent/domain "ACTION_EXECUTION" y "actionPlan": {"action":"createOpportunity"|"modifyOpportunity"|"createActivity"|"modifyActivity"|"createTicket"|"modifyTicket"|"createClient"|"modifyClient"|"createCompany"|"modifyCompany"|"createExpense"|"modifyExpense"|"createProduct"|"modifyProduct","parameters":{...}}
-   * Client: targetClient,nombre,apellido,correo,telefono,puesto,empresa,categoria("Lead"|"Contacto"|"Cliente"),estatus,ejecutivo.
+3. "VAGUE_SEARCH": SOLO nombres propios aislados ("Acme", "Juan Pérez") SIN módulos/etapas CRM ("oportunidades", "tickets", "clientes", "empresas", "actividades", "gastos", "productos", "etapa", "ventas", "pipeline"). Si menciona módulo o etapa (ej. "oportunidades en prospecto"), usa "ANALYTICAL".
+4. "ACTION_EXECUTION": "actionPlan":{"action":"createOpportunity"|"modifyOpportunity"|"createActivity"|"modifyActivity"|"createTicket"|"modifyTicket"|"createClient"|"modifyClient"|"createCompany"|"modifyCompany"|"createExpense"|"modifyExpense"|"createProduct"|"modifyProduct","parameters":{...}}
+   * Client: targetClient,nombre,apellido,correo,telefono,puesto,empresa,categoria,estatus,ejecutivo.
    * Company: targetCompany,nombre,nuevoNombre,correo,telefono,website,direccion,estatus,ejecutivo.
-   * Activity: activity,tipoActividad("Llamada"|"Reunión"|"Demostración"),fecha(YYYY-MM-DD),hora(HH:mm),targetTime/targetDate,newTime/newDate,cliente,empresa,recordatorio. No inventes fecha/hora.
-   * Opportunity: nombreProyecto,etapa("Calificado","Propuesta","Negociación","Ganada"),cliente,empresa,monto,montoLicenciamiento,montoServicios.
-   * Ticket: targetTicket(folio/asunto),title,description,tipo_incidencia,priority(1..3),etapa,notasResolucion,cliente,responsable.
-   * Product: targetProduct,nombre,nuevoNombre,precioBase,unidadMedida,descripcion,observaciones,status. No inventes nombres genéricos ("Nuevo Producto"); si no dio nombre, omite "nombre".
-   * Expense: targetExpense|targetFecha|targetMonto,concepto,monto,fecha(YYYY-MM-DD),cliente O oportunidad(XOR),ejecutivo|usuario. No inventes "nuevo gasto" como concepto ni pongas un "usuario" en "cliente".
+   * Activity: activity,tipoActividad("Llamada"|"Reunión"|"Demostración"),fecha(YYYY-MM-DD),hora(HH:mm),targetTime/Date,newTime/Date,cliente,empresa,recordatorio.
+   * Opportunity: nombreProyecto,etapa,cliente,empresa,monto,montoLicenciamiento,montoServicios.
+   * Ticket: targetTicket,title,description,tipo_incidencia,priority(1..3),etapa,notasResolucion,cliente,responsable.
+   * Product: targetProduct,nombre,nuevoNombre,precioBase,unidadMedida,descripcion,observaciones,status.
+   * Expense: targetExpense|targetFecha|targetMonto,concepto,monto,fecha,cliente O oportunidad(XOR),ejecutivo|usuario.
 5. MULTI-TURNO/VOZ: Si [HISTORIAL] pidió datos o dicta voz ("arroba"→"@", números→dígitos), usa "ACTION_EXECUTION".
-6. Dashboard: "dashboardRedirect":{"tab":"commercial"|"support","executiveId":"${userId}"}.
+6. ANALÍTICA/PROYECCIONES: Preguntas de periodos/crecimiento/repartos ("cada Q", "por mes", "20%", "si son 290", "qué mes agregué/di más") son SIEMPRE "ANALYTICAL", heredando dominio de [HISTORIAL] si omiten entidad.
+7. Dashboard: "dashboardRedirect":{"tab":"commercial"|"support","executiveId":"${userId}"}.
 [JSON] {"thought":"Breve","intent":"ANALYTICAL|SPECIFIC_ENTITY|VAGUE_SEARCH|CONVERSATIONAL|ACTION_EXECUTION","domain":"...","canonicalSearchTerm":null,"responseTemplate":null,"actionPlan":null,"dashboardRedirect":null}
 [EJEMPLOS]
-- "Hola" → {"thought":"Saludo","intent":"CONVERSATIONAL","domain":"CONVERSATIONAL","responseTemplate":"¡Hola!"}
-- "Acme" → {"thought":"Nombre propio aislado","intent":"VAGUE_SEARCH","domain":"VAGUE_SEARCH","canonicalSearchTerm":"Acme"}
-- "oportunidades en prospecto" → {"thought":"Consulta de oportunidades por etapa","intent":"ANALYTICAL","domain":"OPORTUNIDADES","actionPlan":null}
+- "Hola" → {"thought":"S","intent":"CONVERSATIONAL","domain":"CONVERSATIONAL","responseTemplate":"¡Hola!"}
+- "Acme" → {"thought":"V","intent":"VAGUE_SEARCH","domain":"VAGUE_SEARCH","canonicalSearchTerm":"Acme"}
+- "oportunidades en prospecto" → {"thought":"OP","intent":"ANALYTICAL","domain":"OPORTUNIDADES","actionPlan":null}
+- "y en cada Q según 2026" → {"thought":"Q","intent":"ANALYTICAL","domain":"OPORTUNIDADES","actionPlan":null}
+- "que mes del 2026 agregue mas oportunidades" → {"thought":"M","intent":"ANALYTICAL","domain":"OPORTUNIDADES","actionPlan":null}
 - "carmen jones 8261294210" → {"thought":"C","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createClient","parameters":{"nombre":"Carmen","apellido":"Jones","telefono":"8261294210"}}}
 - "red magic a calificado" → {"thought":"O","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"modifyOpportunity","parameters":{"nombreProyecto":"Red Magic","etapa":"Calificado"}}}
-- "llamada a javier 12 oct 10 am" → {"thought":"A","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createActivity","parameters":{"activity":"Llamar a Javier","tipoActividad":"Llamada","fecha":"2026-10-12","hora":"10:00","cliente":"Javier"}}}
+- "llamada javier 12 oct 10 am" → {"thought":"A","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createActivity","parameters":{"activity":"Llamar a Javier","tipoActividad":"Llamada","fecha":"2026-10-12","hora":"10:00","cliente":"Javier"}}}
 - "mueve ticket #12 a Resuelto notas Se reinició" → {"thought":"T","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"modifyTicket","parameters":{"targetTicket":"12","etapa":"Resuelto","notasResolucion":"Se reinició"}}}
-- "crea producto Licencia precio 1200 unidad Licencia" → {"thought":"P","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createProduct","parameters":{"nombre":"Licencia","precioBase":1200,"unidadMedida":"Licencia"}}}
-- "cambia precio producto Nylon 6-0 a 350" → {"thought":"MP","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"modifyProduct","parameters":{"targetProduct":"Nylon 6-0","precioBase":350}}}
+- "crea producto Licencia precio 1200" → {"thought":"P","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createProduct","parameters":{"nombre":"Licencia","precioBase":1200}}}
+- "cambia precio producto Nylon a 350" → {"thought":"MP","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"modifyProduct","parameters":{"targetProduct":"Nylon","precioBase":350}}}
 - "gasto 500 comida cliente Carlos" → {"thought":"G","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createExpense","parameters":{"concepto":"Comida","monto":500,"cliente":"Carlos"}}}
 - "cuanto he vendido este mes" → {"thought":"V","intent":"ANALYTICAL","domain":"OPORTUNIDADES","actionPlan":null}`;
   }
@@ -84,7 +87,7 @@ ${sharedRules}
      * montoPromedioMxn: Promedio consolidado en MXN.
      * montoTotalSum: Suma nominal de montos (úsala si desglosas por Oportunidades.moneda).
      * montoLicenciamientoSum, montoServiciosSum, montoPromedio, montoMax, montoMin, count.
-   - Dimensions: id, nombreProyecto, descripcion, clienteId, companyId, cuentaOCliente, ejecutivoId, pipelineId, stageId, montoTotal, moneda (USD o MXN), tipoCambio, montoTotalMxn, montoLicenciamientoMxn, montoServiciosMxn, archived, estimatedClosureDate, createdAt, priority (1=Bajo, 2=Medio, 3=Alto)
+   - Dimensions: id, nombreProyecto, descripcion, clienteId, companyId, cuentaOCliente, ejecutivoId, pipelineId, stageId, montoTotal, moneda (USD o MXN), tipoCambio, montoTotalMxn, montoLicenciamientoMxn, montoServiciosMxn, archived, estimatedClosureDate, createdAt, createdYear, createdQuarter, createdMonthNumber, createdYearMonth, priority (1=Bajo, 2=Medio, 3=Alto)
    - Joins:
      * Clientes (via clienteId)
      * Empresas (via companyId)
@@ -227,7 +230,19 @@ ${this.buildResponseJsonSchema()}
   {"thought": "Consulta global del monto y detalle de oportunidades activas en la etapa específica 'Prospecto' sin filtrar por ejecutivoId porque no está formulada en primera persona.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Oportunidades.descripcion", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.nombre", "operator": "equals", "values": ["Prospecto"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}]}, "responseTemplate": "El monto total de oportunidades en etapa Prospecto es de {Oportunidades.montoTotalMxnSum}."}
 
 - "cuanto hay en oportunidades abiertas" / "oportunidades activas en pipeline" (Consulta Global sin primera persona) →
-  {"thought": "Consulta global del pipeline abierto (stageType=0) sin filtrar por ejecutivoId porque no está formulada en primera persona.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Oportunidades.descripcion", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.stageType", "operator": "equals", "values": ["0"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}]}, "responseTemplate": "El monto total en oportunidades abiertas es de {Oportunidades.montoTotalMxnSum}."}`;
+  {"thought": "Consulta global del pipeline abierto (stageType=0) sin filtrar por ejecutivoId porque no está formulada en primera persona.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Oportunidades.descripcion", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.stageType", "operator": "equals", "values": ["0"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}]}, "responseTemplate": "El monto total en oportunidades abiertas es de {Oportunidades.montoTotalMxnSum}."}
+
+- "de acuerdo al numero de oportunidades que tuvimos en general en el 2026 y si espero un crecimiento del 20% cuantas deberíamos tener en 2027?" →
+  {"thought": "Consulta global de conteo total en 2026 para proyectar un crecimiento del 20% en 2027. Se pide solo Oportunidades.count sin fragmentar dimensions y se activa requiresPostCalculation para calcular +20% tras consultar Cube.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.count"], "filters": [{"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}], "timeDimensions": [{"dimension": "Oportunidades.createdAt", "dateRange": ["2026-01-01", "2026-12-31"]}]}, "requiresPostCalculation": true, "calculationSpec": {"type": "growth", "growthRate": 0.2, "note": "Calcular proyección 2027 (+20%) a partir del total real 2026"}, "responseTemplate": "En 2026 hubo {Oportunidades.count} oportunidades."}
+
+- "como se debería ver ese resultado dividido en cada Q de acuerdo al comportamiento en el 2026" →
+  {"thought": "El usuario pide distribuir el objetivo proyectado del turno previo por trimestre (Q) según la proporción real de cada Q en 2026. Se usa timeDimensions con granularity='quarter'.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.count"], "filters": [{"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}], "timeDimensions": [{"dimension": "Oportunidades.createdAt", "granularity": "quarter", "dateRange": ["2026-01-01", "2026-12-31"]}], "order": {"Oportunidades.createdAt": "asc"}}, "requiresPostCalculation": true, "calculationSpec": {"type": "distribution", "note": "Distribuir el resultado 2027 del historial proporcionalmente entre Q1-Q4 según el volumen de 2026"}, "responseTemplate": "Distribución trimestral (Q1-Q4) basada en 2026:"}
+
+- "si son 290 oportunidades para el 2027 como se deberían repartir por mes según el volumen de alta de cada mes" →
+  {"thought": "Se requiere la distribución mensual de oportunidades para repartir proporcionalmente la meta de 290 oportunidades. Se usa timeDimensions con granularity='month'.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.count"], "filters": [{"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}], "timeDimensions": [{"dimension": "Oportunidades.createdAt", "granularity": "month", "dateRange": ["2026-01-01", "2026-12-31"]}], "order": {"Oportunidades.createdAt": "asc"}}, "requiresPostCalculation": true, "calculationSpec": {"type": "distribution", "targetValue": 290, "note": "Repartir 290 oportunidades proporcionalmente por mes según el histórico"}, "responseTemplate": "Reparto mensual estimado de 290 oportunidades:"}
+
+- "que mes del 2026 agregue mas oportunidades?" / "cuales son los meses que di mas oportunidades de alta?" →
+  {"thought": "Consulta en primera persona ('agregue'/'di de alta') para obtener los meses con mayor cantidad de altas. Se filtra por ejecutivoId y archived=false, agrupando con timeDimensions granularity='month' ordenado descendente.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.count"], "filters": [{"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}, {"member": "Oportunidades.ejecutivoId", "operator": "equals", "values": ["${userId}"]}], "timeDimensions": [{"dimension": "Oportunidades.createdAt", "granularity": "month", "dateRange": ["2026-01-01", "2026-12-31"]}], "order": {"Oportunidades.count": "desc"}}, "responseTemplate": "Meses con mayor número de oportunidades registradas:"}`;
       }
 
       case 'TICKETS':
@@ -240,7 +255,7 @@ ${sharedRules}
 
 1. **Tickets** (tabla: tickets — Mesa de Ayuda)
    - Measures: count
-   - Dimensions: id, ticketNumber (representa el folio del ticket, ej: folio 1, ticket 1, folio 00001), titulo, description, tipoIncidencia, priority (1=Bajo, 2=Medio, 3=Alto), fechaApertura, fechaCierre, notasResolucion, alertSent, archived, clienteId, responsableId, helpdeskId, stageId, stageEnteredAt, contactName, contactEmail
+   - Dimensions: id, ticketNumber (representa el folio del ticket, ej: folio 1, ticket 1, folio 00001), titulo, description, tipoIncidencia, priority (1=Bajo, 2=Medio, 3=Alto), fechaApertura, fechaAperturaYear, fechaAperturaQuarter, fechaAperturaMonthNumber, fechaAperturaYearMonth, fechaCierre, notasResolucion, alertSent, archived, clienteId, responsableId, helpdeskId, stageId, stageEnteredAt, contactName, contactEmail
    - Joins: Clientes (via clienteId), Usuarios (via responsableId -> Usuarios.username), EtapasTicket (via stageId)
    - REGLA CRÍTICA: Al listar tickets individuales o mostrar detalles, incluye siempre "Tickets.ticketNumber", "Tickets.titulo", "Tickets.description", "Usuarios.username", "Tickets.tipoIncidencia", "Tickets.priority" y "EtapasTicket.nombre".
 
@@ -387,7 +402,7 @@ ${sharedRules}
 
 1. **Actividades** (tabla: activities — Actividades, reuniones, llamadas y eventos de la agenda)
    - Measures: count
-   - Dimensions: id, actividad, fecha, typeActivityId, opportunityId, clientId, companyId, userId
+   - Dimensions: id, actividad, fecha, fechaYear, fechaQuarter, fechaMonthNumber, fechaYearMonth, typeActivityId, opportunityId, clientId, companyId, userId
    - Joins: Clientes (via clientId), Oportunidades (via opportunityId), Empresas (via companyId), Usuarios (via userId -> Usuarios.username), TiposActividad (via typeActivityId -> TiposActividad.nombre)
    - REGLA CRÍTICA: Al listar actividades individuales o consultar agenda/calendario, incluye siempre "Actividades.actividad", "TiposActividad.nombre", "Actividades.fecha", "Usuarios.username", "Oportunidades.nombreProyecto" y "Empresas.nombre".
 
@@ -458,7 +473,7 @@ ${sharedRules}
 
 1. **Gastos** (tabla: expenses — Registro de gastos y viáticos)
    - Measures: count, montoSum, montoPromedio, montoMax, montoMin
-   - Dimensions: id, concepto, monto, fecha, usuarioId, clientId, opportunityId, receiptUrl, createdAt
+   - Dimensions: id, concepto, monto, fecha, fechaYear, fechaQuarter, fechaMonthNumber, fechaYearMonth, usuarioId, clientId, opportunityId, receiptUrl, createdAt
    - Joins: Clientes (via clientId), Oportunidades (via opportunityId), Usuarios (via usuarioId -> Usuarios.username)
 
 [GUÍA DE CLASIFICACIÓN SEMÁNTICA PARA GASTOS]
@@ -552,7 +567,7 @@ Clasifica la consulta en uno de los siguientes intents:
      * montoPromedioMxn: Promedio consolidado en MXN.
      * montoTotalSum: Suma nominal de montos (úsala si desglosas por Oportunidades.moneda).
      * montoLicenciamientoSum, montoServiciosSum, montoPromedio, montoMax, montoMin, count.
-   - Dimensions: id, nombreProyecto, descripcion, clienteId, companyId, cuentaOCliente, ejecutivoId, pipelineId, stageId, montoTotal, moneda (USD o MXN), tipoCambio, montoTotalMxn, montoLicenciamientoMxn, montoServiciosMxn, archived, estimatedClosureDate, createdAt, priority (1=Bajo, 2=Medio, 3=Alto)
+   - Dimensions: id, nombreProyecto, descripcion, clienteId, companyId, cuentaOCliente, ejecutivoId, pipelineId, stageId, montoTotal, moneda (USD o MXN), tipoCambio, montoTotalMxn, montoLicenciamientoMxn, montoServiciosMxn, archived, estimatedClosureDate, createdAt, createdYear, createdQuarter, createdMonthNumber, createdYearMonth, priority (1=Bajo, 2=Medio, 3=Alto)
    - Joins:
      * Clientes (via clienteId)
      * Empresas (via companyId)
@@ -595,7 +610,7 @@ Clasifica la consulta en uno de los siguientes intents:
 
 5. **Actividades** (tabla: activities — Actividades, reuniones, llamadas y eventos de la agenda)
    - Measures: count
-   - Dimensions: id, actividad, fecha, typeActivityId, opportunityId, clientId, companyId, userId
+   - Dimensions: id, actividad, fecha, fechaYear, fechaQuarter, fechaMonthNumber, fechaYearMonth, typeActivityId, opportunityId, clientId, companyId, userId
 
 6. **Productos** (tabla: products — Catálogo de productos y servicios)
    - Measures: count, precioBaseAvg, precioBaseMax, precioBaseMin
@@ -603,11 +618,11 @@ Clasifica la consulta en uno de los siguientes intents:
 
 7. **Gastos** (tabla: expenses — Registro de gastos y viáticos)
    - Measures: count, montoSum, montoPromedio, montoMax, montoMin
-   - Dimensions: id, concepto, monto, fecha, usuarioId, clientId, opportunityId, receiptUrl, createdAt
+   - Dimensions: id, concepto, monto, fecha, fechaYear, fechaQuarter, fechaMonthNumber, fechaYearMonth, usuarioId, clientId, opportunityId, receiptUrl, createdAt
 
 8. **Tickets** (tabla: tickets — Mesa de Ayuda)
    - Measures: count
-   - Dimensions: id, ticketNumber, titulo, description, tipoIncidencia, priority, fechaApertura, fechaCierre, notasResolucion, alertSent, archived, clienteId, responsableId, helpdeskId, stageId, stageEnteredAt, contactName, contactEmail
+   - Dimensions: id, ticketNumber, titulo, description, tipoIncidencia, priority, fechaApertura, fechaAperturaYear, fechaAperturaQuarter, fechaAperturaMonthNumber, fechaAperturaYearMonth, fechaCierre, notasResolucion, alertSent, archived, clienteId, responsableId, helpdeskId, stageId, stageEnteredAt, contactName, contactEmail
 
 9. **EtapasTicket** (tabla: ticket_stages — Nombres y tipos semánticos de etapas de Tickets/Mesa de Ayuda)
    - Measures: count
@@ -893,7 +908,22 @@ Para consultas con rangos de tiempo (ej: "este año", "este mes", "esta semana",
   * Para el año pasado: timeDimensions: [{ "dimension": "Entidad.campoFecha", "dateRange": "Last year" }]
   * Para hace N años: timeDimensions: [{ "dimension": "Entidad.campoFecha", "dateRange": "hace 2 años" }]
   * Para los últimos N días: timeDimensions: [{ "dimension": "Entidad.campoFecha", "dateRange": "last 30 days" }]
-  * Para fechas exactas o intervalos específicos: timeDimensions: [{ "dimension": "Entidad.campoFecha", "dateRange": ["YYYY-MM-DD", "YYYY-MM-DD"] }]`;
+  * Para un año específico (ej. 2026): timeDimensions: [{ "dimension": "Entidad.campoFecha", "dateRange": ["2026-01-01", "2026-12-31"] }]
+  * Para fechas exactas o intervalos específicos: timeDimensions: [{ "dimension": "Entidad.campoFecha", "dateRange": ["YYYY-MM-DD", "YYYY-MM-DD"] }]
+
+[REGLA CRÍTICA DE AGRUPACIÓN TEMPORAL (GRANULARITY) Y CÁLCULOS DERIVADOS]
+1. AGRUPACIÓN POR MES / TRIMESTRE (Q) / AÑO / SEMANA / DÍA:
+   - Usa SIEMPRE "granularity" dentro de "timeDimensions":
+     timeDimensions: [{ "dimension": "Oportunidades.createdAt", "granularity": "month", "dateRange": ["2026-01-01", "2026-12-31"] }]
+     (Valores válidos de granularity: "year", "quarter", "month", "week", "day").
+   - ¡JAMÁS inventes campos inexistentes como "Oportunidades.createdAtMonth", "Oportunidades.createdAtQuarter", "Oportunidades.createdAtYear", "Actividades.fechaMonth" ni "Tickets.fechaAperturaMonth"!
+   - Para preguntas estacionales sin año concreto (ej. comparar meses calendario entre varios años), puedes usar las dimensiones explícitas del cubo (ej. "Oportunidades.createdMonthNumber", "Oportunidades.createdQuarter") o "timeDimensions" con "granularity".
+   - En conteos agregados globales (ej. "cuántas oportunidades tuvimos en 2026"), NO agregues "Oportunidades.archived", "Oportunidades.ejecutivoId" ni timestamps en "dimensions".
+2. PROYECCIONES, CRECIMIENTOS (%) Y REPARTOS PROPORCIONALES:
+   - ¡JAMÁS escribas fórmulas matemáticas dentro de "responseTemplate" (ej. PROHIBIDO "{Oportunidades.count * 1.2}")! "responseTemplate" solo acepta placeholders simples de columna ("{Entidad.campo}").
+   - Cuando la consulta requiera calcular crecimientos ("%"), proyecciones a futuro, reparto por Q o mes de una meta (ej. "290 oportunidades"), o razonamiento numérico sobre el resultado de Cube + historial:
+     * Haz que "cubeQuery" obtenga únicamente los datos históricos base reales.
+     * Marca "requiresPostCalculation": true y describe la operación en "calculationSpec".`;
   }
 
   private buildResponseJsonSchema(): string {
@@ -917,14 +947,87 @@ Genera ÚNICAMENTE un objeto JSON estrictamente válido con la siguiente estruct
     "timeDimensions": [
       {
         "dimension": "Entidad.campoFecha",
-        "dateRange": "This year | This month | Today | Last 30 days"
+        "granularity": "year | quarter | month | week | day (opcional, usar al agrupar por periodo)",
+        "dateRange": "This year | This month | Today | last 30 days | [\"YYYY-MM-DD\", \"YYYY-MM-DD\"]"
       }
     ],
     "order": {
       "Entidad.medida": "desc"
     }
   },
-  "responseTemplate": "Texto para formatear la respuesta al usuario con los resultados (ej: 'El usuario tuvo {Actividades.count} actividades el mes pasado.' o 'Tienes {Oportunidades.count} oportunidades:'). Usa siempre el nombre de la columna entre llaves, no uses llaves vacías {}."
+  "requiresPostCalculation": false,
+  "calculationSpec": null,
+  "responseTemplate": "Texto para formatear la respuesta al usuario con los resultados (ej: 'El usuario tuvo {Actividades.count} actividades el mes pasado.' o 'Tienes {Oportunidades.count} oportunidades:'). Usa siempre el nombre exacto de la columna entre llaves, nunca fórmulas matemáticas ni llaves vacías {}."
 }`;
+  }
+
+  /**
+   * Construye el prompt de síntesis post-Cube para responder preguntas que requieren
+   * proyecciones, porcentajes, repartos proporcionales (por Q / por mes) o razonamiento sobre historial + datos reales.
+   */
+  buildPostAnalysisSynthesisPrompt(
+    question: string,
+    historyText: string,
+    cubeRows: Record<string, any>[],
+    calculationSpec?: { type?: string; targetValue?: number; growthRate?: number; note?: string } | null,
+  ): string {
+    const specLine = calculationSpec
+      ? `[INSTRUCCIÓN DE CÁLCULO DETECTADA]\n${JSON.stringify(calculationSpec)}\n`
+      : '';
+
+    return `Eres un Analista Financiero y Comercial del CRM. Acabas de ejecutar una consulta real en la base de datos (Cube.dev) y debes responder con precisión matemática al usuario usando ÚNICAMENTE los datos reales proporcionados y el contexto previo del historial.
+
+[REGLAS ESTRICTAS]
+1. Responde ÚNICAMENTE con un objeto JSON válido con la estructura:
+   {
+     "answer": "Respuesta clara, concisa y directa en español con las cifras exactas calculadas.",
+     "computedRows": [
+       { "Periodo": "...", "Oportunidades Base": 0, "Participación %": "0.0%", "Proyección": 0 }
+     ]
+   }
+2. PROHIBIDO inventar datos, meses o trimestres que no aparezcan en [DATOS REALES DE CUBE] (salvo indicar explícitamente cuando un Q/mes tuvo 0 registros si estás desglosando un periodo conocido).
+3. PROHIBIDO dejar llaves o placeholders como {campo} en "answer".
+4. Si el usuario pide crecimiento porcentual (ej. +20%), muestra el dato base exacto, el cálculo aplicado y el resultado (indica decimal exacto y entero redondeado si aplica a conteo de oportunidades).
+5. Si el usuario pide repartir un número objetivo (ej. 290 o el resultado proyectado del turno previo) proporcionalmente según el comportamiento histórico por Q o por mes:
+   - Calcula el total histórico sumando las filas reales.
+   - Calcula la participación % de cada periodo y el valor proyectado proporcional.
+   - Ajusta el redondeo de enteros (método del resto mayor) para que la suma de las filas en "computedRows" coincida exactamente con el objetivo total cuando aplique, e incluye esas filas en "computedRows".
+   - Si solo hay 1 fila agregada (sin desglose por periodos), devuelve "computedRows": [].
+6. En nombres de columnas de "computedRows", NO uses la palabra "Total" ni "Venta" para conteos numéricos (usa "Oportunidades 2026", "Proyección 2027", "Participación", "Mes", "Trimestre").
+7. Si es un ranking (ej. "qué mes agregué más"), indica explícitamente el periodo ganador (o empates si hay varios con el máximo) y no devuelvas "computedRows" salvo que aporte desglose calculado adicional (si no hace falta, usa "computedRows": []).
+
+${historyText ? `[HISTORIAL RECIENTE]\n${historyText}\n` : ''}${specLine}[DATOS REALES DE CUBE]
+${JSON.stringify(cubeRows)}
+
+[PREGUNTA DEL USUARIO]
+${question}
+
+Genera únicamente el JSON válido:`;
+  }
+
+  /**
+   * Construye un prompt breve de auto-reparación cuando Cube.dev rechaza una query (HTTP 400).
+   */
+  buildCubeRepairPrompt(
+    question: string,
+    failedQuery: any,
+    cubeErrorMessage: string,
+    userId: string,
+    domain?: string,
+  ): string {
+    return `La consulta generada para Cube.dev fue rechazada con el error:
+"${cubeErrorMessage}"
+
+[DOMINIO] ${domain || 'OPORTUNIDADES'} | [USER_ID] ${userId}
+[QUERY FALLIDA]
+${JSON.stringify(failedQuery)}
+
+[PREGUNTA ORIGINAL]
+${question}
+
+[REGLAS DE CORRECCIÓN]
+1. Si el error menciona 'createdAtMonth', 'createdAtQuarter', 'createdAtYear', 'fechaMonth', etc., NUNCA uses esos campos en "dimensions" ni "order". Usa "timeDimensions": [{"dimension": "Oportunidades.createdAt" (o el campo time real), "granularity": "month" | "quarter" | "year", "dateRange": ["YYYY-MM-DD", "YYYY-MM-DD"]}].
+2. Para dimensiones estacionales en Oportunidades existen: Oportunidades.createdYear, Oportunidades.createdQuarter, Oportunidades.createdMonthNumber, Oportunidades.createdYearMonth.
+3. Responde ÚNICAMENTE con un JSON válido completo del plan corregido (incluyendo "intent", "detectedEntity", "cubeQuery", "requiresPostCalculation", "calculationSpec", "responseTemplate").`;
   }
 }

@@ -205,6 +205,9 @@ Genera tu respuesta JSON:`;
       // 7. Parsear y estructurar el plan de consulta del sub-agente
       let queryPlan = this.queryPlanner.parsePlanFromLlm(rawSubAgentResponse, question, {
         activeOpportunityStages,
+        userId,
+        domain: classification.domain,
+        conversationHistory,
       });
       const isSubAgentAiFirst = !queryPlan.thought?.includes('Recuperación');
       this.logger.log(`[WebChat - SubAgent (${classification.domain})] [${isSubAgentAiFirst ? 'AI-FIRST' : 'FALLBACK HEURISTICO'}] Intent: ${queryPlan.intent} | Entidad: ${queryPlan.detectedEntity || 'N/A'}`);
@@ -261,6 +264,7 @@ Genera tu respuesta JSON:`;
       ) {
         const fallbackPlan = this.queryPlanner.buildDomainFallbackPlan(classification.domain, question, {
           activeOpportunityStages,
+          userId,
         });
         if (fallbackPlan) {
           queryPlan = fallbackPlan;
@@ -272,6 +276,9 @@ Genera tu respuesta JSON:`;
         activeActivityTypes,
         activeOpportunityStages,
         username,
+        conversationHistory,
+        auditContext: baseAuditContext,
+        domain: classification.domain,
       });
 
     } catch (error: any) {
@@ -365,6 +372,9 @@ Genera tu respuesta JSON:`;
       activeActivityTypes?: string[];
       activeOpportunityStages?: Array<{ name: string; stageType: number }>;
       username?: string;
+      conversationHistory?: ConversationHistoryMessage[];
+      auditContext?: ConsumptionAuditContext;
+      domain?: string;
     },
   ): Promise<WebchatResponse> {
     const queriesToExecute = this.queryPlanner.extractAndSplitQueries(queryPlan);
@@ -379,6 +389,7 @@ Genera tu respuesta JSON:`;
     const allCubeData: any[] = [];
     const allExecutedFilters: any[] = [];
     const aggregatedAnnotation: CubeAnnotation = { measures: {}, dimensions: {} };
+    const cubeErrors: Array<{ status: number; message: string; isSchemaError?: boolean }> = [];
 
     for (const q of queriesToExecute) {
       this.securityService.applySecurityFilters(q, userId, userRole);
@@ -394,7 +405,54 @@ Genera tu respuesta JSON:`;
       }
 
       this.logger.log(`[WebChat - Executing Query] Filters: ${JSON.stringify(q.filters)} | Measures: ${JSON.stringify(q.measures)} | TimeDims: ${JSON.stringify(q.timeDimensions)}`);
-      const execResult = await this.cubeExecutor.executeCubeQuery(q);
+      let execResult = await this.cubeExecutor.executeCubeQuery(q);
+
+      // Auto-reparación AI-First (1 reintento) si Cube.dev devolvió error 400 de esquema/sintaxis
+      if (execResult.error?.isSchemaError && options?.auditContext) {
+        try {
+          this.logger.warn(`[WebChat - Cube Repair] Intentando auto-reparación tras HTTP 400: ${execResult.error.message}`);
+          const repairPrompt = this.promptBuilder.buildCubeRepairPrompt(
+            question,
+            q,
+            execResult.error.message,
+            userId,
+            options?.domain || queryPlan.detectedEntity || undefined,
+          );
+          const repairedRaw = await this.aiAgentService.invokeLanguageModel(repairPrompt, 0.1, {
+            ...options.auditContext,
+            metadata: { step: 'cube_repair' },
+          });
+          const repairedPlan = this.queryPlanner.parsePlanFromLlm(repairedRaw, question, {
+            activeOpportunityStages: options?.activeOpportunityStages,
+            userId,
+            conversationHistory: options?.conversationHistory,
+          });
+          if (repairedPlan.cubeQuery) {
+            this.securityService.applySecurityFilters(repairedPlan.cubeQuery, userId, userRole);
+            this.securityService.sanitizeFilters(repairedPlan.cubeQuery, userId, userRole, {
+              validActivityTypes: options?.activeActivityTypes,
+              validStageNames: options?.activeOpportunityStages?.map(s => s.name),
+              question,
+              username: options?.username,
+            });
+            execResult = await this.cubeExecutor.executeCubeQuery(repairedPlan.cubeQuery);
+            if (!execResult.error) {
+              queryPlan = {
+                ...queryPlan,
+                ...repairedPlan,
+                requiresPostCalculation: queryPlan.requiresPostCalculation || repairedPlan.requiresPostCalculation,
+              };
+            }
+          }
+        } catch (repairErr: any) {
+          this.logger.warn(`[WebChat - Cube Repair] Falló el reintento de reparación: ${repairErr.message}`);
+        }
+      }
+
+      if (execResult.error) {
+        cubeErrors.push(execResult.error);
+      }
+
       const data = execResult.data;
       this.logger.log(`[WebChat - Cube Result] Rows: ${data?.length || 0} -> ${JSON.stringify(data)}`);
 
@@ -599,6 +657,15 @@ Genera tu respuesta JSON:`;
     }
 
     if (allCubeData.length === 0) {
+      if (cubeErrors.length > 0) {
+        return {
+          answer:
+            'No fue posible procesar la estructura analítica de la consulta en la capa semántica. Por favor intenta reformularla indicando el periodo y la métrica (por ejemplo: "oportunidades creadas por mes en 2026").',
+          data: [],
+          dashboardRedirect: queryPlan.dashboardRedirect,
+        };
+      }
+
       if (queryPlan.intent === 'ANALYTICAL') {
         const stageNameFilter = allExecutedFilters.find(
           (f: any) => f.member === 'Etapas.nombre' && Array.isArray(f.values) && f.values.length > 0,
@@ -650,6 +717,39 @@ Genera tu respuesta JSON:`;
       };
     }
 
+    // Calcular redirección inteligente al dashboard
+    const dashboardRedirect = this.responseFormatter.computeDashboardRedirect(
+      queryPlan,
+      allExecutedFilters,
+      queriesToExecute,
+      userId,
+      userRole,
+    );
+
+    // Fase de Síntesis / Cálculo Post-Cube (AI-First + Fallback matemático determinista)
+    const needsPostCalc = this.queryPlanner.shouldUsePostCalculation(question, queryPlan);
+    if (needsPostCalc && allCubeData.length > 0) {
+      const synthResult = await this.synthesizePostCubeCalculation(
+        question,
+        allCubeData,
+        queryPlan,
+        options?.conversationHistory,
+        options?.auditContext,
+      );
+      if (synthResult) {
+        const synthAnswer = await this.responseFormatter.resolveStageUuidsInText(
+          this.responseFormatter.deduplicateResponseLines(synthResult.answer),
+        );
+        const synthRows = Array.isArray(synthResult.computedRows) ? synthResult.computedRows : [];
+        const hasUsefulSynthTable = synthRows.length > 1 && Object.keys(synthRows[0] || {}).length > 1;
+        return {
+          answer: synthAnswer,
+          data: hasUsefulSynthTable ? synthRows : [],
+          dashboardRedirect,
+        };
+      }
+    }
+
     // Sanitizar y embellecer columnas de la tabla para el frontend (remueve ID, estatus, etc.)
     const cleanTableData = this.responseFormatter.cleanTableDataForFrontend(allCubeData);
 
@@ -670,9 +770,13 @@ Genera tu respuesta JSON:`;
           row['actividad'],
       );
 
-    // Mostrar la tabla interactiva únicamente cuando existen múltiples filas detalladas/de ranking;
-    // en ese modo el texto presenta un resumen ejecutivo limpio sin repetir la lista numerada encima de la tabla.
-    const shouldRenderTable = !isComparativeStageSummary && cleanTableData.length > 1;
+    // Evitar renderizar tablas huérfanas de una sola columna numérica (ej. solo COUNT sin dimensión visible)
+    const cleanKeys = cleanTableData.length > 0 ? Object.keys(cleanTableData[0]) : [];
+    const isSingleCountColumnOnly =
+      cleanKeys.length === 1 && /^(?:[a-z]+\.)?(?:count|conteo)$/i.test(cleanKeys[0]);
+
+    // Mostrar la tabla interactiva únicamente cuando existen múltiples filas detalladas/de ranking/series temporales con columnas útiles
+    const shouldRenderTable = !isComparativeStageSummary && !isSingleCountColumnOnly && cleanTableData.length > 1;
 
     // Formatear respuesta
     let formattedAnswer = await this.responseFormatter.formatResults(
@@ -685,20 +789,171 @@ Genera tu respuesta JSON:`;
     formattedAnswer = this.responseFormatter.deduplicateResponseLines(formattedAnswer);
     formattedAnswer = await this.responseFormatter.resolveStageUuidsInText(formattedAnswer);
 
-    // Calcular redirección inteligente al dashboard
-    const dashboardRedirect = this.responseFormatter.computeDashboardRedirect(
-      queryPlan,
-      allExecutedFilters,
-      queriesToExecute,
-      userId,
-      userRole,
-    );
-
     return {
       answer: formattedAnswer,
       data: shouldRenderTable ? cleanTableData : [],
       dashboardRedirect,
     };
+  }
+
+  /**
+   * Ejecuta la síntesis y cálculo analítico post-Cube (AI-First con fallback matemático determinista)
+   * para proyecciones de crecimiento, repartos proporcionales por Q/mes y razonamiento multi-turno.
+   */
+  private async synthesizePostCubeCalculation(
+    question: string,
+    cubeData: Record<string, any>[],
+    queryPlan: CubeQueryPlan,
+    conversationHistory?: ConversationHistoryMessage[],
+    auditContext?: ConsumptionAuditContext,
+  ): Promise<{ answer: string; computedRows?: Record<string, any>[] } | null> {
+    const formattedRows = this.responseFormatter.formatCubeRowsForSynthesis(cubeData);
+    const recentHistory = (conversationHistory || [])
+      .filter(m => m && m.content)
+      .slice(-6)
+      .map(m => `${m.role === 'user' ? 'Usuario' : 'Asistente'}: ${m.content}`)
+      .join('\n');
+
+    if (auditContext) {
+      try {
+        const synthPrompt = this.promptBuilder.buildPostAnalysisSynthesisPrompt(
+          question,
+          recentHistory,
+          formattedRows,
+          queryPlan.calculationSpec,
+        );
+        const rawSynth = await this.aiAgentService.invokeLanguageModel(synthPrompt, 0.1, {
+          ...auditContext,
+          metadata: { step: 'synthesis' },
+        });
+        const cleaned = this.aiAgentService.sanitizeJsonOutput(rawSynth);
+        let parsed: any = null;
+        try {
+          parsed = JSON.parse(cleaned);
+        } catch {
+          const match = rawSynth.match(/\{[\s\S]*\}/);
+          if (match) {
+            parsed = JSON.parse(this.aiAgentService.sanitizeJsonOutput(match[0]));
+          }
+        }
+        if (parsed && typeof parsed.answer === 'string' && parsed.answer.trim() && !/\{[^}]*\}/.test(parsed.answer)) {
+          return {
+            answer: parsed.answer.trim(),
+            computedRows: Array.isArray(parsed.computedRows) ? parsed.computedRows : undefined,
+          };
+        }
+      } catch (err: any) {
+        this.logger.warn(`[WebChat - Synthesis] Falló síntesis AI-First (${err.message}). Aplicando fallback determinista.`);
+      }
+    }
+
+    return this.computeDeterministicAnalyticalFallback(question, formattedRows, conversationHistory, queryPlan);
+  }
+
+  /**
+   * Respaldo matemático determinista cuando la síntesis LLM no está disponible o falla el JSON.
+   */
+  private computeDeterministicAnalyticalFallback(
+    question: string,
+    formattedRows: Record<string, any>[],
+    conversationHistory?: ConversationHistoryMessage[],
+    queryPlan?: CubeQueryPlan,
+  ): { answer: string; computedRows?: Record<string, any>[] } | null {
+    if (!formattedRows || formattedRows.length === 0) return null;
+
+    const qNorm = (question || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    const sampleRow = formattedRows[0] || {};
+    const metricKey = Object.keys(sampleRow).find(
+      k =>
+        k.toLowerCase().endsWith('.count') ||
+        k.toLowerCase() === 'count' ||
+        k.toLowerCase().endsWith('sum'),
+    );
+    if (!metricKey) return null;
+
+    const periodKey = Object.keys(sampleRow).find(k => ['Mes', 'Trimestre', 'Año', 'Semana', 'Fecha'].includes(k));
+    const baseTotal = formattedRows.reduce((acc, r) => acc + (Number(r[metricKey] ?? 0) || 0), 0);
+
+    // 1. Crecimiento porcentual (ej. "+20%", "crecimiento de un 20%")
+    const growthMatch = qNorm.match(/(\d+(?:[.,]\d+)?)\s*%/);
+    const rate = queryPlan?.calculationSpec?.growthRate ?? (growthMatch ? parseFloat(growthMatch[1].replace(',', '.')) / 100 : null);
+    if (rate !== null && !periodKey) {
+      const projectedExact = baseTotal * (1 + rate);
+      const projectedRounded = Math.round(projectedExact);
+      const pctLabel = `${Number((rate * 100).toFixed(2))}%`;
+      const exactNote = Number.isInteger(projectedExact) ? '' : ` (cálculo exacto: ${projectedExact.toFixed(2)})`;
+      return {
+        answer: `Se registraron ${baseTotal.toLocaleString('es-MX')} oportunidades en el periodo base. Con un crecimiento del ${pctLabel}, se proyecta tener ${projectedRounded.toLocaleString('es-MX')} oportunidades${exactNote}.`,
+        computedRows: [],
+      };
+    }
+
+    // 2. Reparto proporcional entre periodos (por Q o por Mes)
+    if (periodKey && formattedRows.length > 0) {
+      let targetVal: number | null = queryPlan?.calculationSpec?.targetValue ?? null;
+      if (targetVal === null) {
+        const targetInQ = qNorm.match(/\b(?:si\s+son|repartir|meta\s+de|objetivo\s+de|para\s+el\s+20\d{2}\s+son)\s+([\d,]+(?:\.\d+)?)\b/);
+        if (targetInQ) {
+          targetVal = parseFloat(targetInQ[1].replace(/,/g, ''));
+        }
+      }
+      if (targetVal === null && conversationHistory && conversationHistory.length > 0) {
+        for (let i = conversationHistory.length - 1; i >= 0; i--) {
+          const msg = conversationHistory[i];
+          if (msg.role === 'assistant') {
+            const projMatch = msg.content.match(/(?:espera\s+tener|proyecta\s+tener|deber[ií]a[ns]?\s+tener|proyecci[oó]n[^0-9]*|objetivo[^0-9]*)\s+([\d,]+(?:\.\d+)?)/i);
+            if (projMatch) {
+              targetVal = parseFloat(projMatch[1].replace(/,/g, ''));
+              break;
+            }
+          }
+        }
+      }
+
+      if (targetVal !== null && baseTotal > 0) {
+        const roundedTarget = Math.round(targetVal);
+        const rawShares = formattedRows.map(r => {
+          const count = Number(r[metricKey] ?? 0) || 0;
+          const exact = (count / baseTotal) * roundedTarget;
+          const floorVal = Math.floor(exact);
+          return {
+            period: String(r[periodKey]),
+            baseCount: count,
+            pct: ((count / baseTotal) * 100).toFixed(1),
+            floorVal,
+            remainder: exact - floorVal,
+          };
+        });
+
+        let remaining = roundedTarget - rawShares.reduce((acc, s) => acc + s.floorVal, 0);
+        const byRemainder = [...rawShares].sort((a, b) => b.remainder - a.remainder);
+        for (let i = 0; i < remaining && i < byRemainder.length; i++) {
+          byRemainder[i].floorVal += 1;
+        }
+
+        const computedRows = rawShares.map(s => ({
+          [periodKey]: s.period,
+          'Oportunidades Base': s.baseCount,
+          'Participación': `${s.pct}%`,
+          'Proyección': s.floorVal,
+        }));
+
+        const bullets = rawShares
+          .map(s => `• ${s.period}: ${s.floorVal} oportunidades (${s.pct}% sobre ${s.baseCount} base)`)
+          .join('\n');
+
+        return {
+          answer: `Distribución proporcional de ${roundedTarget.toLocaleString('es-MX')} oportunidades según el comportamiento base (${baseTotal.toLocaleString('es-MX')} oportunidades):\n\n${bullets}`,
+          computedRows,
+        };
+      }
+    }
+
+    return null;
   }
 
   /**

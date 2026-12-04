@@ -1336,4 +1336,359 @@ describe('Webchat Semantic Layer Updates & Formatter Suite', () => {
       }
     });
   });
+
+  describe('Temporal Granularities, Auto-Repair, First-Person Verbs & Post-Cube Analytical Synthesis', () => {
+    it('should resolve explicit years, quarters and month-year strings in resolveDateRange', () => {
+      const mockAiAgent: any = { getCubeApiToken: jest.fn().mockReturnValue('mock-token') };
+      const cubeExec = new WebchatCubeExecutorService(mockAiAgent);
+
+      expect(cubeExec.resolveDateRange('2026')).toEqual(['2026-01-01', '2026-12-31']);
+      expect(cubeExec.resolveDateRange('año 2026')).toEqual(['2026-01-01', '2026-12-31']);
+      expect(cubeExec.resolveDateRange('Q1 2026')).toEqual(['2026-01-01', '2026-03-31']);
+      expect(cubeExec.resolveDateRange('primer trimestre de 2026')).toEqual(['2026-01-01', '2026-03-31']);
+      expect(cubeExec.resolveDateRange('noviembre 2026')).toEqual(['2026-11-01', '2026-11-30']);
+      expect(cubeExec.resolveDateRange('2026-11')).toEqual(['2026-11-01', '2026-11-30']);
+    });
+
+    it('should auto-repair hallucinated Oportunidades.createdAtMonth and createdAtQuarter to timeDimensions granularity before Cube execution', async () => {
+      const mockAiAgent: any = { getCubeApiToken: jest.fn().mockReturnValue('mock-token') };
+      const cubeExec = new WebchatCubeExecutorService(mockAiAgent);
+
+      const originalFetch = global.fetch;
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          data: [
+            { 'Oportunidades.createdAt.month': '2026-11-01T00:00:00.000', 'Oportunidades.count': '187' },
+            { 'Oportunidades.createdAt.month': '2026-10-01T00:00:00.000', 'Oportunidades.count': '49' },
+          ],
+          annotation: { measures: {}, dimensions: {} },
+        }),
+      });
+      global.fetch = fetchMock as any;
+
+      try {
+        const res = await cubeExec.executeCubeQuery({
+          measures: ['Oportunidades.count'],
+          dimensions: ['Oportunidades.createdAtMonth'],
+          timeDimensions: [{ dimension: 'Oportunidades.createdAt', dateRange: '2026' }],
+          order: { 'Oportunidades.createdAtMonth': 'asc' },
+        });
+
+        expect(res.error).toBeUndefined();
+        expect(res.data).toHaveLength(2);
+        const sentBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+        expect(sentBody.query.dimensions).toBeUndefined();
+        expect(sentBody.query.measures).toEqual(['Oportunidades.count']);
+        expect(sentBody.query.timeDimensions).toEqual([
+          {
+            dimension: 'Oportunidades.createdAt',
+            granularity: 'month',
+            dateRange: ['2026-01-01', '2026-12-31'],
+          },
+        ]);
+        expect(sentBody.query.order).toEqual([['Oportunidades.createdAt', 'asc']]);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('should return structured error instead of empty data when Cube.dev responds HTTP 400', async () => {
+      const mockAiAgent: any = { getCubeApiToken: jest.fn().mockReturnValue('mock-token') };
+      const cubeExec = new WebchatCubeExecutorService(mockAiAgent);
+
+      const originalFetch = global.fetch;
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        text: async () => '{"type":"UserError","error":"Invalid member"}',
+      }) as any;
+
+      try {
+        const res = await cubeExec.executeCubeQuery({ measures: ['Oportunidades.invalido'] as any });
+        expect(res.data).toEqual([]);
+        expect(res.error).toEqual({
+          status: 400,
+          message: '{"type":"UserError","error":"Invalid member"}',
+          isSchemaError: true,
+        });
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+
+    it('should preserve own ejecutivoId for Admin when phrasing uses "di de alta" or "agregue" and strip on global "tuvimos en general"', () => {
+      const security = new WebchatSecurityService();
+      const adminId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+
+      expect(security.isPersonalFirstPersonQuery('que mes del 2026 agregue mas oportunidades?', 'Admin')).toBe(true);
+      expect(security.isPersonalFirstPersonQuery('cuales son los meses que di mas oportunidades de alta?', 'Admin')).toBe(true);
+      expect(
+        security.isPersonalFirstPersonQuery(
+          'De acuerdo al numero de oportunidades que tuvimos en general en el 2026',
+          'Admin',
+        ),
+      ).toBe(false);
+
+      const personalQuery: any = {
+        measures: ['Oportunidades.count'],
+        filters: [
+          { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+          { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [adminId] },
+        ],
+      };
+      security.sanitizeFilters(personalQuery, adminId, 'admin', {
+        question: 'que mes del 2026 agregue mas oportunidades?',
+        username: 'Admin',
+      });
+      expect(personalQuery.filters).toContainEqual({
+        member: 'Oportunidades.ejecutivoId',
+        operator: 'equals',
+        values: [adminId],
+      });
+    });
+
+    it('should preserve and format time granularity buckets in cleanTableDataForFrontend and safely evaluate/clean template expressions', () => {
+      const formatter = new WebchatResponseFormatterService(
+        { invokeLanguageModel: jest.fn() } as any,
+        { findOne: jest.fn() } as any,
+        { findOne: jest.fn() } as any,
+      );
+
+      const cleanMonthly = formatter.cleanTableDataForFrontend([
+        { 'Oportunidades.createdAt.month': '2026-11-01T00:00:00.000', 'Oportunidades.count': '187' },
+        { 'Oportunidades.createdAt.month': '2026-10-01T00:00:00.000', 'Oportunidades.count': '49' },
+      ]);
+      expect(cleanMonthly).toEqual([
+        { Mes: 'Noviembre 2026', Oportunidades: 187 },
+        { Mes: 'Octubre 2026', Oportunidades: 49 },
+      ]);
+
+      const cleanQuarterly = formatter.cleanTableDataForFrontend([
+        { 'Oportunidades.createdAt.quarter': '2026-04-01T00:00:00.000', 'Oportunidades.count': '10' },
+        { 'Oportunidades.createdAt.quarter': '2026-10-01T00:00:00.000', 'Oportunidades.count': '226' },
+      ]);
+      expect(cleanQuarterly).toEqual([
+        { Trimestre: 'Q2 2026', Oportunidades: 10 },
+        { Trimestre: 'Q4 2026', Oportunidades: 226 },
+      ]);
+
+      // Safe expression evaluation fallback (no leaked {Oportunidades.count * 1.2})
+      const rendered = formatter.simpleFormat(
+        [{ 'Oportunidades.count': 236 }],
+        'En 2026 hubo {Oportunidades.count} oportunidades. Con +20% son {Oportunidades.count * 1.2} y sin {desconocido expr}.',
+      );
+      expect(rendered).toContain('236');
+      expect(rendered).toContain('283.2');
+      expect(rendered).not.toContain('{');
+      expect(rendered).not.toContain('}');
+    });
+
+    it('should handle end-to-end growth projection, Q/monthly proportional distribution (290), and Cube 400 self-healing retry in WebchatService', async () => {
+      const adminId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+      const createServiceWithMock = (llmResponses: string[], fetchImpl: jest.Mock) => {
+        const mockAiAgent: any = {
+          invokeLanguageModel: jest.fn(),
+          sanitizeJsonOutput: (s: string) => s,
+          getCubeApiToken: jest.fn().mockReturnValue('mock-token'),
+          commitTurnConsumption: jest.fn().mockResolvedValue(null),
+        };
+        for (const r of llmResponses) {
+          mockAiAgent.invokeLanguageModel.mockResolvedValueOnce(r);
+        }
+        const security = new WebchatSecurityService();
+        const cubeExec = new WebchatCubeExecutorService(mockAiAgent);
+        const matcher = new WebchatEntityMatcherService(cubeExec, security, { query: jest.fn() } as any);
+        const planner = new WebchatQueryPlannerService(mockAiAgent, matcher);
+        const formatter = new WebchatResponseFormatterService(
+          mockAiAgent,
+          { findOne: jest.fn().mockResolvedValue(null) } as any,
+          { findOne: jest.fn().mockResolvedValue(null) } as any,
+        );
+        const actionExec: any = {
+          getActiveActivityTypeNames: jest.fn().mockResolvedValue(['Llamada']),
+          getActiveOpportunityStages: jest.fn().mockResolvedValue([{ name: 'Prospecto', stageType: 0 }]),
+        };
+        const service = new WebchatService(
+          mockAiAgent,
+          new WebchatPromptBuilderService(),
+          planner,
+          security,
+          cubeExec,
+          matcher,
+          formatter,
+          actionExec,
+        );
+        return { service, mockAiAgent, fetchMock: fetchImpl };
+      };
+
+      const originalFetch = global.fetch;
+
+      try {
+        // 1) Turno 1: Crecimiento 20% sobre 2026 (AI-First + Síntesis)
+        const fetchTurn1 = jest.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({ data: [{ 'Oportunidades.count': '236' }], annotation: { measures: {}, dimensions: {} } }),
+        });
+        global.fetch = fetchTurn1 as any;
+
+        const turn1Setup = createServiceWithMock(
+          [
+            JSON.stringify({ intent: 'ANALYTICAL', domain: 'OPORTUNIDADES', actionPlan: null }),
+            JSON.stringify({
+              intent: 'ANALYTICAL',
+              detectedEntity: 'Oportunidades',
+              cubeQuery: {
+                measures: ['Oportunidades.count'],
+                filters: [{ member: 'Oportunidades.archived', operator: 'equals', values: ['false'] }],
+                timeDimensions: [{ dimension: 'Oportunidades.createdAt', dateRange: ['2026-01-01', '2026-12-31'] }],
+              },
+              requiresPostCalculation: true,
+              calculationSpec: { type: 'growth', growthRate: 0.2 },
+              responseTemplate: 'En 2026 hubo {Oportunidades.count} oportunidades.',
+            }),
+            JSON.stringify({
+              answer: 'En 2026 hubo 236 oportunidades. Con un crecimiento del 20%, en 2027 deberías tener 283.2 oportunidades (aprox. 283).',
+              computedRows: [],
+            }),
+          ],
+          fetchTurn1,
+        );
+
+        const res1 = await turn1Setup.service.processQuery(
+          'De acuerdo al numero de oportunidades que tuvimos en general en el 2026, y si espero un crecimiento de un 20% cuantas son las que deberíamos tener durante el 2027?',
+          adminId,
+          'admin',
+          'Admin User',
+          [],
+        );
+        expect(res1.answer).toContain('236');
+        expect(res1.answer).toContain('283');
+        expect(res1.answer).not.toContain('{Oportunidades.count');
+        expect(res1.data).toEqual([]);
+
+        // 2) Turno 3: Reparto de 290 oportunidades por mes usando Fallback Matemático Determinista si síntesis LLM falla
+        const fetchTurn3 = jest.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({
+            data: [
+              { 'Oportunidades.createdAt.month': '2026-10-01T00:00:00.000', 'Oportunidades.count': '49' },
+              { 'Oportunidades.createdAt.month': '2026-11-01T00:00:00.000', 'Oportunidades.count': '187' },
+            ],
+            annotation: { measures: {}, dimensions: {} },
+          }),
+        });
+        global.fetch = fetchTurn3 as any;
+
+        const turn3Setup = createServiceWithMock(
+          [
+            JSON.stringify({ intent: 'ANALYTICAL', domain: 'OPORTUNIDADES', actionPlan: null }),
+            JSON.stringify({
+              intent: 'ANALYTICAL',
+              detectedEntity: 'Oportunidades',
+              cubeQuery: {
+                measures: ['Oportunidades.count'],
+                filters: [{ member: 'Oportunidades.archived', operator: 'equals', values: ['false'] }],
+                timeDimensions: [{ dimension: 'Oportunidades.createdAt', granularity: 'month', dateRange: ['2026-01-01', '2026-12-31'] }],
+              },
+              requiresPostCalculation: true,
+              calculationSpec: { type: 'distribution', targetValue: 290 },
+            }),
+            'invalid-json-from-synthesis', // fuerza fallback matemático determinista
+          ],
+          fetchTurn3,
+        );
+
+        const res3 = await turn3Setup.service.processQuery(
+          'si son 290 oportunidades para el 2027 como se deberían de repartir esas oportunidades por mes de acuerdo al volumen que se da de alta cada mes',
+          adminId,
+          'admin',
+          'Admin User',
+          [],
+        );
+        expect(res3.answer).toContain('290');
+        expect(res3.answer).toContain('Octubre 2026');
+        expect(res3.answer).toContain('Noviembre 2026');
+        expect(res3.data).toHaveLength(2);
+        const totalProyeccion = (res3.data || []).reduce((acc, r) => acc + Number(r['Proyección'] || 0), 0);
+        expect(totalProyeccion).toBe(290);
+
+        // 3) Turno 6: Auto-reparación ante error 400 de Cube y preservación de ejecutivoId para Admin
+        const fetchTurn6 = jest
+          .fn()
+          .mockResolvedValueOnce({
+            ok: false,
+            status: 400,
+            text: async () => '{"type":"UserError","error":"\'badField\' not found"}',
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            json: async () => ({
+              data: [
+                { 'Oportunidades.createdAt.month': '2026-11-01T00:00:00.000', 'Oportunidades.count': '120' },
+                { 'Oportunidades.createdAt.month': '2026-10-01T00:00:00.000', 'Oportunidades.count': '30' },
+              ],
+              annotation: { measures: {}, dimensions: {} },
+            }),
+          });
+        global.fetch = fetchTurn6 as any;
+
+        const turn6Setup = createServiceWithMock(
+          [
+            JSON.stringify({ intent: 'ANALYTICAL', domain: 'OPORTUNIDADES', actionPlan: null }),
+            JSON.stringify({
+              intent: 'ANALYTICAL',
+              detectedEntity: 'Oportunidades',
+              cubeQuery: {
+                measures: ['Oportunidades.count'],
+                dimensions: ['Oportunidades.badField'],
+                filters: [
+                  { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+                  { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [adminId] },
+                ],
+              },
+            }),
+            // Respuesta del repair prompt
+            JSON.stringify({
+              intent: 'ANALYTICAL',
+              detectedEntity: 'Oportunidades',
+              cubeQuery: {
+                measures: ['Oportunidades.count'],
+                filters: [
+                  { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+                  { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [adminId] },
+                ],
+                timeDimensions: [{ dimension: 'Oportunidades.createdAt', granularity: 'month', dateRange: ['2026-01-01', '2026-12-31'] }],
+                order: { 'Oportunidades.count': 'desc' },
+              },
+            }),
+          ],
+          fetchTurn6,
+        );
+
+        const res6 = await turn6Setup.service.processQuery(
+          'que mes del 2026 agregue mas oportunidades?',
+          adminId,
+          'admin',
+          'Admin User',
+          [],
+        );
+        expect(fetchTurn6).toHaveBeenCalledTimes(2);
+        const repairedBody = JSON.parse(fetchTurn6.mock.calls[1][1].body);
+        expect(repairedBody.query.filters).toContainEqual({
+          member: 'Oportunidades.ejecutivoId',
+          operator: 'equals',
+          values: [adminId],
+        });
+        expect(res6.answer).toContain('Noviembre 2026');
+        expect(res6.answer).toContain('120');
+        expect(res6.data).toEqual([
+          { Mes: 'Noviembre 2026', Oportunidades: 120 },
+          { Mes: 'Octubre 2026', Oportunidades: 30 },
+        ]);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
+  });
 });

@@ -357,5 +357,96 @@ describe('WebchatQueryPlannerService & PromptBuilder - Módulo de Gastos', () =>
       expect(routerPrompt.length).toBeLessThan(5000);
     });
   });
+
+  describe('Analítica Temporal, Seguimientos Multi-Turno y Proyecciones', () => {
+    it('debe heredar el dominio OPORTUNIDADES del historial en seguimientos cortos por Q o mes', () => {
+      const history = [
+        {
+          role: 'user',
+          content: 'De acuerdo al numero de oportunidades que tuvimos en general en el 2026, y si espero un crecimiento de un 20% cuantas son las que deberíamos tener durante el 2027?',
+        },
+        {
+          role: 'assistant',
+          content: 'En 2026 hubo 236 oportunidades. Con un crecimiento del 20%, se proyecta tener 283 oportunidades.',
+        },
+      ];
+
+      expect(
+        planner.inferDomainFromQuestion(
+          'y como se debería de ver ese resultado dividido en cada Q de acuerdo al comportamiento en el 2026',
+          history,
+        ),
+      ).toBe('OPORTUNIDADES');
+
+      const reclasificado = planner.parseRouterClassification(
+        JSON.stringify({ intent: 'CONVERSATIONAL', domain: 'CONVERSATIONAL' }),
+        'y como se debería de ver ese resultado dividido en cada Q',
+        history,
+      );
+      expect(reclasificado.intent).toBe('ANALYTICAL');
+      expect(reclasificado.domain).toBe('OPORTUNIDADES');
+    });
+
+    it('no debe clasificar preguntas pasadas en primera persona ("agregué", "di de alta") como ACTION_EXECUTION', () => {
+      expect(planner.inferDomainFromQuestion('que mes del 2026 agregue mas oportunidades?')).toBe('OPORTUNIDADES');
+      expect(planner.inferDomainFromQuestion('cuales son los meses que di mas oportunidades de alta?')).toBe('OPORTUNIDADES');
+    });
+
+    it('debe detectar consultas que requieren cálculo o síntesis post-Cube', () => {
+      expect(
+        planner.shouldUsePostCalculation(
+          'De acuerdo al numero de oportunidades que tuvimos en 2026, si espero un crecimiento de 20% cuantas deberíamos tener en 2027?',
+        ),
+      ).toBe(true);
+      expect(
+        planner.shouldUsePostCalculation(
+          'si son 290 oportunidades para el 2027 como se deberían de repartir por mes',
+        ),
+      ).toBe(true);
+      expect(
+        planner.shouldUsePostCalculation('cuantas oportunidades tengo', {
+          responseTemplate: 'Se espera tener {Oportunidades.count * 1.2}',
+        }),
+      ).toBe(true);
+      expect(planner.shouldUsePostCalculation('que mes del 2026 agregue mas oportunidades?')).toBe(false);
+    });
+
+    it('debe construir un plan temporal válido con granularity y ejecutivoId mediante buildDomainFallbackPlan', () => {
+      const userId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+      const fallbackMonth = planner.buildDomainFallbackPlan(
+        'OPORTUNIDADES',
+        'que mes del 2026 agregue mas oportunidades?',
+        { userId },
+      );
+
+      expect(fallbackMonth?.cubeQuery?.measures).toEqual(['Oportunidades.count']);
+      expect(fallbackMonth?.cubeQuery?.timeDimensions).toEqual([
+        {
+          dimension: 'Oportunidades.createdAt',
+          granularity: 'month',
+          dateRange: ['2026-01-01', '2026-12-31'],
+        },
+      ]);
+      expect(fallbackMonth?.cubeQuery?.filters).toContainEqual({
+        member: 'Oportunidades.ejecutivoId',
+        operator: 'equals',
+        values: [userId],
+      });
+      expect(fallbackMonth?.cubeQuery?.order).toEqual({ 'Oportunidades.count': 'desc' });
+
+      const fallbackQuarter = planner.buildDomainFallbackPlan(
+        'OPORTUNIDADES',
+        'y como se debería de ver ese resultado dividido en cada Q de acuerdo al comportamiento en el 2026',
+      );
+      expect(fallbackQuarter?.requiresPostCalculation).toBe(true);
+      expect(fallbackQuarter?.cubeQuery?.timeDimensions).toEqual([
+        {
+          dimension: 'Oportunidades.createdAt',
+          granularity: 'quarter',
+          dateRange: ['2026-01-01', '2026-12-31'],
+        },
+      ]);
+    });
+  });
 });
 

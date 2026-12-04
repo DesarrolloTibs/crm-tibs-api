@@ -159,6 +159,104 @@ export class WebchatResponseFormatterService {
     return strVal;
   }
 
+  private static readonly SPANISH_MONTHS = [
+    'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
+    'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
+  ];
+
+  /**
+   * Formatea claves/valores temporales con granularidad de Cube.dev (`.month`, `.quarter`, `.year`, `.week`, `.day`)
+   * o dimensiones calendario derivadas (`createdYear`, `createdQuarter`, `createdMonthNumber`, `createdYearMonth`)
+   * a etiquetas legibles en español.
+   */
+  formatTimeBucketEntry(key: string, val: any): { header: string; displayValue: string; granularity: string } | null {
+    if (!key || val === null || val === undefined || val === '') return null;
+    const lower = key.trim().toLowerCase();
+    const colOnly = lower.split('.').pop() || lower;
+
+    // 1. Dimensiones calendario explícitas del esquema Cube (ej. Oportunidades.createdMonthNumber)
+    if (colOnly.endsWith('monthnumber') || colOnly === 'mesnumero') {
+      const mNum = Number(val);
+      if (!Number.isNaN(mNum) && mNum >= 1 && mNum <= 12) {
+        return {
+          header: 'Mes',
+          displayValue: WebchatResponseFormatterService.SPANISH_MONTHS[mNum - 1],
+          granularity: 'month',
+        };
+      }
+    }
+    if (colOnly.endsWith('yearmonth')) {
+      const m = String(val).match(/^(\d{4})[-/](\d{1,2})$/);
+      if (m) {
+        const idx = parseInt(m[2], 10) - 1;
+        const mName = WebchatResponseFormatterService.SPANISH_MONTHS[idx] || m[2];
+        return { header: 'Mes', displayValue: `${mName} ${m[1]}`, granularity: 'month' };
+      }
+    }
+    if (colOnly === 'createdquarter' || colOnly === 'fechaquarter' || colOnly === 'fechaaperturaquarter') {
+      return { header: 'Trimestre', displayValue: String(val), granularity: 'quarter' };
+    }
+    if (colOnly === 'createdyear' || colOnly === 'fechayear' || colOnly === 'fechaaperturayear') {
+      return { header: 'Año', displayValue: String(val), granularity: 'year' };
+    }
+
+    // 2. Granularidades nativas de Cube.dev timeDimensions (Cubo.campo.month | .quarter | .year | .week | .day)
+    const granMatch = lower.match(/\.(year|quarter|month|week|day)$/);
+    if (!granMatch) return null;
+
+    const granularity = granMatch[1];
+    const strVal = String(val).trim();
+    const isoMatch = strVal.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!isoMatch) {
+      const headerMap: Record<string, string> = {
+        year: 'Año',
+        quarter: 'Trimestre',
+        month: 'Mes',
+        week: 'Semana',
+        day: 'Fecha',
+      };
+      return { header: headerMap[granularity] || key, displayValue: strVal, granularity };
+    }
+
+    const y = isoMatch[1];
+    const mNum = parseInt(isoMatch[2], 10);
+    const d = isoMatch[3];
+
+    if (granularity === 'year') {
+      return { header: 'Año', displayValue: y, granularity };
+    }
+    if (granularity === 'quarter') {
+      const q = Math.floor((mNum - 1) / 3) + 1;
+      return { header: 'Trimestre', displayValue: `Q${q} ${y}`, granularity };
+    }
+    if (granularity === 'month') {
+      const mName = WebchatResponseFormatterService.SPANISH_MONTHS[mNum - 1] || isoMatch[2];
+      return { header: 'Mes', displayValue: `${mName} ${y}`, granularity };
+    }
+    if (granularity === 'week') {
+      return { header: 'Semana', displayValue: `Semana ${d}/${isoMatch[2]}/${y}`, granularity };
+    }
+    return { header: 'Fecha', displayValue: `${d}/${isoMatch[2]}/${y}`, granularity };
+  }
+
+  /**
+   * Pre-formatea filas de Cube para síntesis post-consulta, preservando valores pero traduciendo buckets ISO a etiquetas claras.
+   */
+  formatCubeRowsForSynthesis(data: Record<string, any>[]): Record<string, any>[] {
+    return (data || []).map(row => {
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(row)) {
+        const bucket = this.formatTimeBucketEntry(k, v);
+        if (bucket) {
+          out[bucket.header] = bucket.displayValue;
+        } else {
+          out[k] = v;
+        }
+      }
+      return out;
+    });
+  }
+
   /**
    * Sanitiza y embellece los datos que se enviarán a la tabla visual del frontend,
    * eliminando IDs técnicos (UUIDs), estatus internos y columnas irrelevantes.
@@ -178,8 +276,7 @@ export class WebchatResponseFormatterService {
       /alertsent/i,
       /receipturl/i,
       /password/i,
-      /createdat/i,
-      /updatedat/i,
+      /(?:^|\.)(?:createdat|updatedat)$/i,
       /profileimage/i,
       /stagetype/i,
       /stage_type/i,
@@ -204,14 +301,18 @@ export class WebchatResponseFormatterService {
       }),
     );
 
+    const hasTemporalBucketColumns = data.some(row =>
+      Object.keys(row).some(k => this.formatTimeBucketEntry(k, row[k]) !== null),
+    );
+
     const isExcluded = (key: string, row: Record<string, any>): boolean => {
       const lower = key.trim().toLowerCase();
       if (EXCLUDED_KEY_PATTERNS.some(pattern => pattern.test(lower))) {
         return true;
       }
-      // Excluir count/conteo si hay columnas descriptivas de registros individuales o vale 1 en todas las filas
+      // Excluir count/conteo si hay columnas descriptivas de registros individuales o vale 1 en todas las filas (salvo en series temporales donde 1 oportunidad en un mes sí es dato válido)
       if (lower === 'count' || lower.endsWith('.count') || lower === 'conteo' || lower.endsWith('.conteo')) {
-        if (hasDescriptiveColumns || data.every(r => Number(r[key]) === 1 || Number(r[key]) === 0)) {
+        if (hasDescriptiveColumns || (!hasTemporalBucketColumns && data.every(r => Number(r[key]) === 1 || Number(r[key]) === 0))) {
           return true;
         }
       }
@@ -250,6 +351,20 @@ export class WebchatResponseFormatterService {
         }
 
         if (isExcluded(key, row)) continue;
+
+        // Formatear buckets temporales (granularidades .month, .quarter, .year, .week, .day o dimensiones calendario)
+        const timeBucket = this.formatTimeBucketEntry(key, val);
+        if (timeBucket) {
+          cleanRow[timeBucket.header] = timeBucket.displayValue;
+          continue;
+        }
+
+        // Renombrar conteos en series temporales o agregadas a una etiqueta amigable
+        if (hasTemporalBucketColumns && (lower === 'oportunidades.count' || lower === 'tickets.count' || lower === 'actividades.count' || lower === 'gastos.count')) {
+          const entityHeader = key.split('.')[0];
+          cleanRow[entityHeader] = Number(val);
+          continue;
+        }
 
         // Columnas de Gastos: evitar prefijo "Gastos." en texto/fecha para prevenir falsos positivos de moneda y desfase horario
         if (lower === 'gastos.concepto') {
@@ -462,6 +577,36 @@ export class WebchatResponseFormatterService {
       return lines.join('\n');
     }
 
+    // 1.5 Series temporales agregadas (por mes, trimestre, año, semana) sin detalle individual
+    const firstRow = cubeData[0] || {};
+    const timeKey = Object.keys(firstRow).find(k => this.formatTimeBucketEntry(k, firstRow[k]) !== null);
+    if (timeKey && !cubeData.some(r => r['Oportunidades.nombreProyecto'] || r['Tickets.titulo'] || r['Actividades.actividad'])) {
+      const metricKey = Object.keys(firstRow).find(
+        k => k !== timeKey && (k.toLowerCase().endsWith('.count') || k.toLowerCase() === 'count' || this.isCurrencyField(k, annotation) || !Number.isNaN(Number(firstRow[k]))),
+      );
+      if (metricKey) {
+        const isCurr = this.isCurrencyField(metricKey, annotation);
+        const rowsWithVals = cubeData.map(r => {
+          const bucket = this.formatTimeBucketEntry(timeKey, r[timeKey]);
+          return {
+            period: bucket ? bucket.displayValue : String(r[timeKey]),
+            val: Number(r[metricKey] ?? 0) || 0,
+          };
+        });
+        const totalVal = rowsWithVals.reduce((acc, r) => acc + r.val, 0);
+        const maxVal = Math.max(...rowsWithVals.map(r => r.val));
+        const topPeriods = rowsWithVals.filter(r => r.val === maxVal).map(r => `**${r.period}**`);
+        const fmtVal = (n: number) => (isCurr ? this.formatCurrency(n, 'MXN') : n.toLocaleString('es-MX'));
+        const periodWord = (this.formatTimeBucketEntry(timeKey, firstRow[timeKey])?.header || 'periodo').toLowerCase();
+        const peakText =
+          topPeriods.length > 1
+            ? `Hay un empate en el primer lugar entre ${topPeriods.join(' y ')} con **${fmtVal(maxVal)}** cada uno.`
+            : `El ${periodWord} con mayor volumen fue ${topPeriods[0]} con **${fmtVal(maxVal)}**.`;
+
+        return `Se encontraron **${fmtVal(totalVal)}** en **${count} periodos**.\n\n• ${peakText}\n\nConsulta el desglose completo de los **${count} periodos** en la tabla inferior.`;
+      }
+    }
+
     // 2. Si hay plantilla con placeholders {campo} (ej. métricas agregadas o rankings)
     if (queryPlan.responseTemplate && queryPlan.responseTemplate.includes('{')) {
       const headerRow = this.buildMultiRowTemplateContext(cubeData, queryPlan.responseTemplate, annotation);
@@ -646,10 +791,12 @@ export class WebchatResponseFormatterService {
           return `${idx + 1}. ${username}${metricsStr}`;
         }
 
-        // Fallback genérico para cualquier fila
+        // Fallback genérico para cualquier fila (formateando buckets temporales si existen)
         const parts = Object.entries(row)
           .filter(([k]) => !k.toLowerCase().endsWith('id'))
           .map(([k, v]) => {
+            const bucket = this.formatTimeBucketEntry(k, v);
+            if (bucket) return bucket.displayValue;
             if (this.isCurrencyField(k, annotation)) return this.formatCurrency(v, rowCurrency);
             return String(v);
           });
@@ -994,7 +1141,10 @@ export class WebchatResponseFormatterService {
           displayVal = 'No especificado';
         }
       } else {
-        if (isCurrency) {
+        const bucket = this.formatTimeBucketEntry(key, val);
+        if (bucket) {
+          displayVal = bucket.displayValue;
+        } else if (isCurrency) {
           displayVal = this.formatCurrency(val, fieldCurrency);
         } else if (typeof val === 'number') {
           displayVal = val.toLocaleString('es-MX');
@@ -1055,8 +1205,24 @@ export class WebchatResponseFormatterService {
       }
     }
 
-    // 4. Limpiar placeholders residuales para no mostrarlos al usuario (incluye {} o {desconocido})
-    formatted = formatted.replace(/\{[a-zA-Z0-9_.]*\}/g, '').replace(/\s{2,}/g, ' ').trim();
+    // 3.5 Red de seguridad para expresiones aritméticas simples en plantilla (ej. {Oportunidades.count * 1.2})
+    formatted = formatted.replace(/\{([a-zA-Z0-9_.]+)\s*([+\-*/])\s*(\d+(?:\.\d+)?)\}/g, (_match, exprKey, op, numStr) => {
+      const matchedEntry = Object.entries(row).find(
+        ([k]) => k === exprKey || (k.split('.').pop() || k) === exprKey,
+      );
+      const baseNum = matchedEntry ? Number(matchedEntry[1]) : NaN;
+      const factor = Number(numStr);
+      if (Number.isNaN(baseNum) || Number.isNaN(factor)) return '';
+      let res = baseNum;
+      if (op === '*') res = baseNum * factor;
+      else if (op === '/') res = factor !== 0 ? baseNum / factor : baseNum;
+      else if (op === '+') res = baseNum + factor;
+      else if (op === '-') res = baseNum - factor;
+      return Number.isInteger(res) ? res.toLocaleString('es-MX') : Number(res.toFixed(2)).toLocaleString('es-MX');
+    });
+
+    // 4. Limpiar placeholders residuales para no mostrarlos al usuario (incluye {}, {desconocido} o expresiones no evaluables)
+    formatted = formatted.replace(/\{[^}]*\}/g, '').replace(/\s{2,}/g, ' ').trim();
     formatted = formatted
       .replace(/\b(MXN|USD)\s+\1\b/gi, '$1')
       .replace(/\b(MXN|USD)\s+(pesos|dólares|dolares)\b/gi, '$1')

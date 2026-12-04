@@ -208,7 +208,7 @@ export class WebchatSecurityService {
     const normQ = this.normalizeString(question);
 
     const firstPersonPattern =
-      /\b(mi|mis|mia|mias|mio|mios|yo|conmigo|tengo|tuve|tendre|vendi|gane|gaste|cotice|cerre|perdi|llevo|atendi|resolvi|agende|programe|registre|cree)\b|\b(?:a|de|para|por)\s+mi\b|\bhe\s+[a-z]{3,}\b|\b(?:asignad[oa]s?\s+a\s+mi|a\s+mi\s+cargo|bajo\s+mi\s+cargo)\b/;
+      /\b(mi|mis|mia|mias|mio|mios|yo|conmigo|tengo|tuve|tendre|vendi|gane|gaste|cotice|cerre|perdi|llevo|atendi|resolvi|agende|programe|registre|cree|agregue|subi|cargue|genere|levante|capture|ingrese|anote|apunte|abri|hice)\b|\bdi(?:\s+de\s+alta|\s+alta|\s+mas|\s+menos)?\b|\b(?:a|de|para|por)\s+mi\b|\bhe\s+[a-z]{3,}\b|\b(?:asignad[oa]s?\s+a\s+mi|a\s+mi\s+cargo|bajo\s+mi\s+cargo)\b/;
 
     if (firstPersonPattern.test(normQ)) {
       return true;
