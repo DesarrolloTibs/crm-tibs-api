@@ -283,12 +283,15 @@ export class WebchatResponseFormatterService {
 
   /**
    * Formatea los resultados crudos en una respuesta amigable usando plantillas directas y el generador inteligente (cero tokens extra).
+   * Cuando `options.omitRowList` es `true` (porque el frontend ya renderizará la tabla interactiva con todos los registros),
+   * genera un resumen ejecutivo claro y conciso SIN repetir la lista numerada en texto.
    */
   async formatResults(
     originalQuestion: string,
     cubeData: any[],
     queryPlan: CubeQueryPlan,
     annotation?: CubeAnnotation,
+    options?: { omitRowList?: boolean },
   ): Promise<string> {
     if (!cubeData || cubeData.length === 0) {
       return 'No se encontraron resultados para tu consulta. ¿Quieres intentar con otros filtros?';
@@ -300,6 +303,11 @@ export class WebchatResponseFormatterService {
     // 0. Si es una agregación por etapa / comparativa, SIEMPRE generar el resumen estructurado y limpio
     if (hasStageType && !hasDescriptive) {
       return this.generateSmartSummary(cubeData, originalQuestion, queryPlan, annotation);
+    }
+
+    // 0.1 Modo Tabla Activo: evitar duplicar N filas como lista de texto encima de la tabla visual
+    if (options?.omitRowList && cubeData.length > 1) {
+      return this.buildExecutiveDatasetSummary(originalQuestion, cubeData, queryPlan, annotation);
     }
 
     // 1. Si hay un template con placeholders {campo}, interpolarlo
@@ -330,6 +338,193 @@ export class WebchatResponseFormatterService {
     }
 
     return summary;
+  }
+
+  /**
+   * Construye un resumen ejecutivo conciso (totales, montos consolidados y distribución clave)
+   * para acompañar a la tabla interactiva del frontend sin duplicar una lista numerada de registros.
+   */
+  buildExecutiveDatasetSummary(
+    originalQuestion: string,
+    cubeData: any[],
+    queryPlan: CubeQueryPlan,
+    annotation?: CubeAnnotation,
+  ): string {
+    const count = cubeData.length;
+
+    // 1. Caso especializado para Oportunidades con desglose ejecutivo (monto consolidado, cotizadas vs por definir, etapas)
+    const isOpportunityRows =
+      queryPlan.detectedEntity === 'Oportunidades' &&
+      cubeData.some(
+        r =>
+          r['Oportunidades.nombreProyecto'] !== undefined ||
+          r['nombreProyecto'] !== undefined ||
+          r['Oportunidades.montoTotal'] !== undefined ||
+          r['montoTotal'] !== undefined,
+      );
+
+    if (isOpportunityRows) {
+      let totalMxn = 0;
+      let hasMxnMeasure = false;
+      let nominalMxn = 0;
+      let nominalUsd = 0;
+      let withAmountCount = 0;
+      let zeroAmountCount = 0;
+      const stageCounts = new Map<string, number>();
+
+      for (const row of cubeData) {
+        const stName = row['Etapas.nombre'] || row['etapa'];
+        if (stName) {
+          stageCounts.set(String(stName), (stageCounts.get(String(stName)) || 0) + 1);
+        }
+
+        const curr = String(row['Oportunidades.moneda'] || row['moneda'] || 'MXN').toUpperCase();
+        const nomRaw = row['Oportunidades.montoTotal'] ?? row['montoTotal'];
+        const nom = nomRaw !== undefined && nomRaw !== null && nomRaw !== '' ? parseFloat(String(nomRaw)) : NaN;
+
+        const mxnRaw =
+          row['Oportunidades.montoTotalMxnSum'] ??
+          row['montoTotalMxnSum'] ??
+          row['Oportunidades.montoTotalMxn'] ??
+          row['montoTotalMxn'];
+        const mxn = mxnRaw !== undefined && mxnRaw !== null && mxnRaw !== '' ? parseFloat(String(mxnRaw)) : NaN;
+
+        if (!isNaN(mxn)) {
+          totalMxn += mxn;
+          hasMxnMeasure = true;
+        }
+
+        const effectiveVal = !isNaN(nom) ? nom : (!isNaN(mxn) ? mxn : 0);
+        if (effectiveVal > 0) {
+          withAmountCount++;
+          if (!isNaN(nom)) {
+            if (curr === 'USD') nominalUsd += nom;
+            else nominalMxn += nom;
+          }
+        } else {
+          zeroAmountCount++;
+        }
+      }
+
+      const stagePhrase =
+        stageCounts.size === 1 ? ` en la etapa **${Array.from(stageCounts.keys())[0]}**` : '';
+
+      let totalAmountDisplay = '$0.00 MXN';
+      if (hasMxnMeasure) {
+        totalAmountDisplay = this.formatCurrency(totalMxn, 'MXN');
+      } else if (nominalUsd > 0 && nominalMxn === 0) {
+        totalAmountDisplay = this.formatCurrency(nominalUsd, 'USD');
+      } else if (nominalMxn > 0 && nominalUsd === 0) {
+        totalAmountDisplay = this.formatCurrency(nominalMxn, 'MXN');
+      } else if (nominalMxn > 0 && nominalUsd > 0) {
+        totalAmountDisplay = `${this.formatCurrency(nominalMxn, 'MXN')} + ${this.formatCurrency(nominalUsd, 'USD')}`;
+      }
+
+      const consolidatedLabel = hasMxnMeasure && nominalUsd > 0 ? ' consolidado' : '';
+      const lines: string[] = [
+        `Se encontraron **${count} oportunidades**${stagePhrase} con un monto total${consolidatedLabel} de **${totalAmountDisplay}**.`,
+      ];
+
+      const bullets: string[] = [];
+      if (withAmountCount > 0 && zeroAmountCount > 0) {
+        const currDetail =
+          nominalMxn > 0 && nominalUsd > 0
+            ? ` (${this.formatCurrency(nominalMxn, 'MXN')} y ${this.formatCurrency(nominalUsd, 'USD')})`
+            : '';
+        bullets.push(
+          `• **Con monto cotizado:** ${withAmountCount} ${withAmountCount === 1 ? 'oportunidad' : 'oportunidades'}${currDetail}`,
+        );
+        bullets.push(
+          `• **Monto por definir ($0.00):** ${zeroAmountCount} ${zeroAmountCount === 1 ? 'oportunidad' : 'oportunidades'}`,
+        );
+      } else if (zeroAmountCount === count) {
+        bullets.push(`• **Estado de montos:** Las ${count} oportunidades tienen monto por definir ($0.00).`);
+      } else if (nominalMxn > 0 && nominalUsd > 0) {
+        bullets.push(
+          `• **Desglose por moneda:** ${this.formatCurrency(nominalMxn, 'MXN')} y ${this.formatCurrency(nominalUsd, 'USD')}`,
+        );
+      }
+
+      if (stageCounts.size > 1) {
+        const topStages = Array.from(stageCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([st, c]) => `${st}: ${c}`)
+          .join(' | ');
+        bullets.push(`• **Distribución por etapa:** ${topStages}`);
+      }
+
+      if (bullets.length > 0) {
+        lines.push('', ...bullets);
+      }
+
+      lines.push('', `Consulta el detalle completo de los **${count} registros** en la tabla inferior.`);
+      return lines.join('\n');
+    }
+
+    // 2. Si hay plantilla con placeholders {campo} (ej. métricas agregadas o rankings)
+    if (queryPlan.responseTemplate && queryPlan.responseTemplate.includes('{')) {
+      const headerRow = this.buildMultiRowTemplateContext(cubeData, queryPlan.responseTemplate, annotation);
+      let header = this.interpolateTemplateRow(headerRow, queryPlan.responseTemplate, annotation)
+        .replace(/:\s*$/, '.');
+
+      const firstCount = cubeData[0]['Oportunidades.count'] ?? cubeData[0]['count'] ?? cubeData[0]['Tickets.count'] ?? cubeData[0]['Actividades.count'];
+      const secondCount = cubeData[1]['Oportunidades.count'] ?? cubeData[1]['count'] ?? cubeData[1]['Tickets.count'] ?? cubeData[1]['Actividades.count'];
+      const firstUser = cubeData[0]['Usuarios.username'] || cubeData[0]['username'];
+      const secondUser = cubeData[1]['Usuarios.username'] || cubeData[1]['username'];
+
+      if (firstCount !== undefined && secondCount !== undefined && Number(firstCount) === Number(secondCount) && firstUser && secondUser) {
+        const tiedUsers = cubeData
+          .filter(r => Number(r['Oportunidades.count'] ?? r['count'] ?? r['Tickets.count'] ?? r['Actividades.count']) === Number(firstCount))
+          .map(r => `${r['Usuarios.username'] || r['username']}`);
+        if (tiedUsers.length > 1) {
+          header = `Hay un empate en el primer lugar entre ${tiedUsers.join(' y ')} con ${firstCount} registros cada uno.`;
+        }
+      }
+
+      return `${header}\n\nConsulta el detalle completo de los **${count} registros** en la tabla inferior.`;
+    }
+
+    // 3. Resumen ejecutivo determinista general (Gastos, Tickets, Actividades, Clientes, Empresas, Productos)
+    const planWithoutStaticHeader: CubeQueryPlan = { ...queryPlan, responseTemplate: undefined };
+    const baseSummary = this.generateSmartSummary(cubeData, originalQuestion, planWithoutStaticHeader, annotation)
+      .replace(/:\s*$/, '.');
+
+    const extraBullets: string[] = [];
+    if (queryPlan.detectedEntity === 'Tickets' || cubeData.some(r => r['EtapasTicket.nombre'] !== undefined)) {
+      const tStages = new Map<string, number>();
+      for (const r of cubeData) {
+        const st = r['EtapasTicket.nombre'];
+        if (st) tStages.set(String(st), (tStages.get(String(st)) || 0) + 1);
+      }
+      if (tStages.size > 0) {
+        const dist = Array.from(tStages.entries())
+          .sort((a, b) => b[1] - a[1])
+          .map(([s, c]) => `${s}: ${c}`)
+          .join(' | ');
+        extraBullets.push(`• **Por etapa:** ${dist}`);
+      }
+    } else if (queryPlan.detectedEntity === 'Actividades' || cubeData.some(r => r['TiposActividad.nombre'] !== undefined)) {
+      const aTypes = new Map<string, number>();
+      for (const r of cubeData) {
+        const tp = r['TiposActividad.nombre'];
+        if (tp) aTypes.set(String(tp), (aTypes.get(String(tp)) || 0) + 1);
+      }
+      if (aTypes.size > 0) {
+        const dist = Array.from(aTypes.entries())
+          .sort((a, b) => b[1] - a[1])
+          .map(([t, c]) => `${t}: ${c}`)
+          .join(' | ');
+        extraBullets.push(`• **Por tipo:** ${dist}`);
+      }
+    }
+
+    const parts = [baseSummary];
+    if (extraBullets.length > 0) {
+      parts.push('', ...extraBullets);
+    }
+    parts.push('', `Consulta el detalle completo de los **${count} registros** en la tabla inferior.`);
+    return parts.join('\n');
   }
 
   /**
@@ -538,9 +733,18 @@ export class WebchatResponseFormatterService {
     for (const row of cubeData) {
       const rowCurrency = row['Oportunidades.moneda'] || row['moneda'] || 'MXN';
       const hasExpenseDetailMonto = row['Gastos.monto'] !== undefined || row['monto'] !== undefined;
+      const hasOppAggregateSum =
+        row['Oportunidades.montoTotalMxnSum'] !== undefined ||
+        row['montoTotalMxnSum'] !== undefined ||
+        row['Oportunidades.montoTotalSum'] !== undefined ||
+        row['montoTotalSum'] !== undefined;
+
       for (const [key, val] of Object.entries(row)) {
         const lowerKey = key.toLowerCase();
         if (hasExpenseDetailMonto && (lowerKey === 'gastos.montosum' || lowerKey === 'montosum')) {
+          continue;
+        }
+        if (hasOppAggregateSum && (lowerKey === 'oportunidades.montototal' || lowerKey === 'montototal')) {
           continue;
         }
         if (this.isCurrencyField(key, annotation)) {
@@ -561,6 +765,9 @@ export class WebchatResponseFormatterService {
     const count = cubeData.length;
     const qLower = (originalQuestion || '').toLowerCase();
     const isTopQuery = qLower.includes('top') || qLower.includes('antiguas') || qLower.includes('recientes') || qLower.includes('primeras') || qLower.includes('últimas') || qLower.includes('ultimas');
+    const asksForAmount =
+      /\b(monto|valor|dinero|cu[aá]nto|vendido|cotizado|suma|total\s+en)\b/i.test(qLower) ||
+      (queryPlan.cubeQuery?.measures || []).some(m => this.isCurrencyField(m, annotation));
     const entityType = queryPlan.detectedEntity || 'registro';
     const entityLabel = entityType === 'Oportunidades' ? (count === 1 ? 'oportunidad' : 'oportunidades')
       : entityType === 'Tickets' ? (count === 1 ? 'ticket' : 'tickets')
@@ -570,7 +777,7 @@ export class WebchatResponseFormatterService {
       : entityType === 'Gastos' ? (count === 1 ? 'gasto' : 'gastos')
       : (count === 1 ? 'registro' : 'registros');
 
-    if (hasMonto && totalMonto > 0) {
+    if (hasMonto && (totalMonto > 0 || asksForAmount)) {
       const formattedMonto = this.formatCurrency(totalMonto, detectedCurrency);
       if (isTopQuery) {
         return `Se encontraron las ${count} ${entityLabel} principales con un monto acumulado de ${formattedMonto}.`;

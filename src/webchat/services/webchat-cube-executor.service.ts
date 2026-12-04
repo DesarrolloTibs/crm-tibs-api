@@ -127,8 +127,23 @@ export class WebchatCubeExecutorService {
       if (orderFormatted) {
         queryPayload.order = orderFormatted;
       }
+      const UNBOUNDED_CUBE_LIMIT = 10000;
+      const isUnboundedQuery = !cubeQuery.limit;
       if (cubeQuery.limit) {
         queryPayload.limit = cubeQuery.limit;
+      } else {
+        queryPayload.limit = UNBOUNDED_CUBE_LIMIT;
+        // Garantizar orden determinista por ID primario en consultas sin tope para paginación segura por offset
+        if (Array.isArray(queryPayload.dimensions)) {
+          const idDim = queryPayload.dimensions.find((d: string) => typeof d === 'string' && d.toLowerCase().endsWith('.id'));
+          if (idDim) {
+            if (!queryPayload.order) {
+              queryPayload.order = [[idDim, 'asc']];
+            } else if (Array.isArray(queryPayload.order) && !queryPayload.order.some(([m]: [string, string]) => m === idDim)) {
+              queryPayload.order = [...queryPayload.order, [idDim, 'asc']];
+            }
+          }
+        }
       }
       if (cubeQuery.timeDimensions && cubeQuery.timeDimensions.length > 0) {
         const sanitizedTimeDimensions = this.sanitizeTimeDimensions(cubeQuery.timeDimensions, timezone);
@@ -143,15 +158,16 @@ export class WebchatCubeExecutorService {
 
       const token = this.aiAgentService.getCubeApiToken(tenantSchema);
       const cubeApiUrl = process.env.CUBE_API_URL || 'http://127.0.0.1:4000';
+      const headers = {
+        'Content-Type': 'application/json',
+        Authorization: token,
+        'x-tenant-schema': tenantSchema,
+        'x-tenant-id': tenantSchema,
+      };
 
       const response = await fetch(`${cubeApiUrl}/cubejs-api/v1/load`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: token,
-          'x-tenant-schema': tenantSchema,
-          'x-tenant-id': tenantSchema,
-        },
+        headers,
         body: JSON.stringify({
           query: queryPayload,
           securityContext: { tenantSchema },
@@ -160,9 +176,73 @@ export class WebchatCubeExecutorService {
 
       if (response.ok) {
         const resJson: any = await response.json();
+        const firstPageData: Record<string, any>[] = Array.isArray(resJson?.data) ? resJson.data : [];
+        const annotation = resJson?.annotation;
+
+        // Si es una consulta sin tope solicitado por el usuario y Cube truncó la primera página (p. ej. a 100 filas por queryRewrite),
+        // paginar automáticamente con offset hasta obtener la totalidad de registros (tope de seguridad: UNBOUNDED_CUBE_LIMIT).
+        if (
+          isUnboundedQuery &&
+          firstPageData.length >= 100 &&
+          firstPageData.length < UNBOUNDED_CUBE_LIMIT &&
+          firstPageData.length % 100 === 0
+        ) {
+          const allRows: Record<string, any>[] = [...firstPageData];
+          const pageSize = firstPageData.length;
+          const idField = Array.isArray(queryPayload.dimensions)
+            ? queryPayload.dimensions.find((d: string) => typeof d === 'string' && d.toLowerCase().endsWith('.id'))
+            : undefined;
+          const seenKeys = new Set<string>(
+            firstPageData.map(r => (idField && r[idField] !== undefined ? String(r[idField]) : JSON.stringify(r))),
+          );
+
+          let currentOffset = pageSize;
+          while (allRows.length < UNBOUNDED_CUBE_LIMIT) {
+            const pagePayload = { ...queryPayload, limit: pageSize, offset: currentOffset };
+            const pageRes = await fetch(`${cubeApiUrl}/cubejs-api/v1/load`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                query: pagePayload,
+                securityContext: { tenantSchema },
+              }),
+            });
+            if (!pageRes.ok) break;
+            const pageJson: any = await pageRes.json();
+            const pageData: Record<string, any>[] = Array.isArray(pageJson?.data) ? pageJson.data : [];
+            if (pageData.length === 0) break;
+
+            let addedInPage = 0;
+            for (const row of pageData) {
+              const rowKey = idField && row[idField] !== undefined ? String(row[idField]) : JSON.stringify(row);
+              if (!seenKeys.has(rowKey)) {
+                seenKeys.add(rowKey);
+                allRows.push(row);
+                addedInPage++;
+              }
+            }
+
+            if (addedInPage === 0 || pageData.length < pageSize) {
+              break;
+            }
+            currentOffset += pageSize;
+          }
+
+          if (allRows.length > firstPageData.length) {
+            this.logger.log(
+              `[Cube Executor - Pagination] Paginación automática completada para ${tenantSchema}: ${allRows.length} registros totales recuperados.`,
+            );
+          }
+
+          return {
+            data: allRows,
+            annotation,
+          };
+        }
+
         return {
-          data: resJson?.data || [],
-          annotation: resJson?.annotation,
+          data: firstPageData,
+          annotation,
         };
       } else {
         const errText = await response.text();
@@ -1030,7 +1110,7 @@ export class WebchatCubeExecutorService {
       let vals = Array.isArray(f.values) ? f.values : (f.values !== undefined ? [f.values] : []);
       const lowerMem = member.toLowerCase();
 
-      // Remapear miembros de etapas para basarse ÚNICAMENTE en stageType
+      // Normalizar filtros de etapas: stageType numérico ('0','1','2') para estados genéricos, Etapas.nombre para etapas específicas del pipeline
       if (
         lowerMem === 'oportunidades.etapa' ||
         lowerMem === 'oportunidades.stage' ||
@@ -1040,34 +1120,18 @@ export class WebchatCubeExecutorService {
         lowerMem === 'etapas.stagetype' ||
         lowerMem === 'etapas.type'
       ) {
-        const valStr = vals.map((v: any) => String(v).toLowerCase()).join(' ');
-        if (
-          valStr.includes('ganada') ||
-          valStr.includes('ganado') ||
-          valStr.includes('venta') ||
-          valStr.includes('exitosa') ||
-          valStr.includes('exitoso') ||
-          valStr === '1'
-        ) {
+        const valStr = vals.map((v: any) => String(v).toLowerCase().trim()).join(' ');
+        if (valStr === '1' || /^(ganad[oa]s?|ventas?|cerrad[oa]s?)$/.test(valStr)) {
           member = 'Etapas.stageType';
           vals = ['1'];
-        } else if (
-          valStr.includes('perdida') ||
-          valStr.includes('perdido') ||
-          valStr === '2'
-        ) {
+        } else if (valStr === '2' || /^(perdid[oa]s?|cancelad[oa]s?|descartad[oa]s?)$/.test(valStr)) {
           member = 'Etapas.stageType';
           vals = ['2'];
-        } else if (
-          valStr.includes('abierta') ||
-          valStr.includes('abierto') ||
-          valStr.includes('proceso') ||
-          valStr === '0'
-        ) {
+        } else if (valStr === '0' || /^(abiert[oa]s?|en\s+proceso|proceso|pipeline|en\s+curso)$/.test(valStr)) {
           member = 'Etapas.stageType';
           vals = ['0'];
         } else {
-          member = 'Etapas.stageType';
+          member = 'Etapas.nombre';
         }
       } else if (
         lowerMem === 'tickets.etapa' ||
@@ -1078,15 +1142,15 @@ export class WebchatCubeExecutorService {
         lowerMem === 'etapasticket.nombre' ||
         lowerMem === 'etapasticket.stagetype'
       ) {
-        const valStr = vals.map((v: any) => String(v).toLowerCase()).join(' ');
-        if (valStr.includes('abierto') || valStr.includes('abierta') || valStr === '0') {
+        const valStr = vals.map((v: any) => String(v).toLowerCase().trim()).join(' ');
+        if (valStr === '0' || /^(abiert[oa]s?|pendientes?)$/.test(valStr)) {
           member = 'EtapasTicket.stageType';
           vals = ['0'];
-        } else if (valStr.includes('cerrado') || valStr.includes('cerrada') || valStr.includes('resuelto') || valStr === '1') {
+        } else if (valStr === '1' || /^(cerrad[oa]s?|resuelt[oa]s?|solucionad[oa]s?)$/.test(valStr)) {
           member = 'EtapasTicket.stageType';
           vals = ['1'];
         } else {
-          member = 'EtapasTicket.stageType';
+          member = 'EtapasTicket.nombre';
         }
       } else if (lowerMem === 'actividades.tipo' || lowerMem === 'actividades.tipoactividad') {
         member = 'TiposActividad.nombre';

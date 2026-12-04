@@ -3,6 +3,8 @@ import { WebchatPromptBuilderService } from './webchat-prompt-builder.service';
 import { WebchatSecurityService } from './webchat-security.service';
 import { WebchatEntityMatcherService } from './webchat-entity-matcher.service';
 import { WebchatCubeExecutorService } from './webchat-cube-executor.service';
+import { WebchatQueryPlannerService } from './webchat-query-planner.service';
+import { WebchatService } from '../webchat.service';
 import { CubeAnnotation, CubeQueryPlan } from '../interfaces/webchat.interfaces';
 
 describe('Webchat Semantic Layer Updates & Formatter Suite', () => {
@@ -318,6 +320,51 @@ describe('Webchat Semantic Layer Updates & Formatter Suite', () => {
         detectedEntity: 'Gastos',
       });
       expect(summary).toBe('Se encontraron 1 gasto con un monto total de $3,000.00 MXN.');
+    });
+
+    it('should report $0.00 MXN total when opportunities in Prospecto have zero amount ("Por definir") and avoid double-counting montoTotal + montoTotalMxnSum', async () => {
+      const zeroProspectoRows = [
+        {
+          'Oportunidades.id': 'opp-1',
+          'Oportunidades.nombreProyecto': 'Evento Canacintra Ensenada',
+          'Oportunidades.cuentaOCliente': 'Canacintra Ensenada',
+          'Oportunidades.montoTotal': '0.00',
+          'Oportunidades.moneda': 'USD',
+          'Oportunidades.montoTotalMxnSum': '0.00',
+          'Etapas.nombre': 'Prospecto',
+        },
+        {
+          'Oportunidades.id': 'opp-2',
+          'Oportunidades.nombreProyecto': 'Landing Page Automation',
+          'Oportunidades.cuentaOCliente': 'Inquo',
+          'Oportunidades.montoTotal': '0.00',
+          'Oportunidades.moneda': 'USD',
+          'Oportunidades.montoTotalMxnSum': '0.00',
+          'Etapas.nombre': 'Prospecto',
+        },
+      ];
+      const plan: CubeQueryPlan = {
+        intent: 'ANALYTICAL',
+        detectedEntity: 'Oportunidades',
+        cubeQuery: { measures: ['Oportunidades.montoTotalMxnSum'] },
+      };
+
+      const res = await formatterService.formatResults('monto de oportunidades en etapa de prospecto', zeroProspectoRows, plan);
+      expect(res).toContain('Se encontraron 2 oportunidades con un monto total de $0.00 MXN.');
+      expect(res).toContain('1. Evento Canacintra Ensenada (Canacintra Ensenada) — $0.00 USD [Prospecto]');
+      expect(res).toContain('2. Landing Page Automation (Inquo) — $0.00 USD [Prospecto]');
+
+      // Verificar que no duplique cuando montoTotal y montoTotalMxnSum vienen en la misma fila
+      const mixedRows = [
+        {
+          'Oportunidades.nombreProyecto': 'Proyecto USD',
+          'Oportunidades.montoTotal': '100.00',
+          'Oportunidades.moneda': 'USD',
+          'Oportunidades.montoTotalMxnSum': '1900.00',
+        },
+      ];
+      const summaryNoDouble = formatterService.generateSmartSummary(mixedRows, 'monto de oportunidades', plan);
+      expect(summaryNoDouble).toBe('Se encontraron 1 oportunidad con un monto total de $1,900.00 MXN.');
     });
   });
 
@@ -641,6 +688,103 @@ describe('Webchat Semantic Layer Updates & Formatter Suite', () => {
       expect(prodQuery.dimensions).toEqual(['Productos.nombre', 'Productos.createdAt']);
       expect(prodQuery.filters).toHaveLength(1);
     });
+
+    it('should strip LLM-hallucinated own ejecutivoId on global Admin query and rescue explicit stage "Prospecto"', () => {
+      const adminId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+      const query: any = {
+        measures: ['Oportunidades.montoTotalMxnSum'],
+        dimensions: ['Oportunidades.nombreProyecto', 'Etapas.nombre'],
+        filters: [
+          { member: 'Etapas.stageType', operator: 'equals', values: ['0'] },
+          { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+          { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [adminId] },
+        ],
+      };
+
+      securityService.sanitizeFilters(query, adminId, 'admin', {
+        validStageNames: ['Prospecto', 'Calificado', 'Estimación', 'Propuesta', 'Negociación', 'Cierre Exitoso', 'Cierre Perdido'],
+        question: 'monto de oportunidades en etapa de prospecto',
+        username: 'Hector Esparza',
+      });
+
+      expect(query.filters).toEqual([
+        { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+        { member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] },
+      ]);
+    });
+
+    it('should preserve own ejecutivoId for Admin when query is in first person ("mis oportunidades en prospecto")', () => {
+      const adminId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+      const query: any = {
+        measures: ['Oportunidades.montoTotalMxnSum'],
+        filters: [
+          { member: 'Etapas.stageType', operator: 'equals', values: ['0'] },
+          { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+          { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [adminId] },
+        ],
+      };
+
+      securityService.sanitizeFilters(query, adminId, 'admin', {
+        validStageNames: ['Prospecto', 'Calificado', 'Estimación', 'Propuesta', 'Negociación'],
+        question: 'mis oportunidades en prospecto',
+        username: 'Hector Esparza',
+      });
+
+      expect(query.filters).toEqual([
+        { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+        { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [adminId] },
+        { member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] },
+      ]);
+    });
+
+    it('should always enforce own ejecutivoId for Executive role even on global-phrased stage queries', () => {
+      const execId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+      const query: any = {
+        measures: ['Oportunidades.montoTotalMxnSum'],
+        filters: [
+          { member: 'Etapas.stageType', operator: 'equals', values: ['0'] },
+          { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+        ],
+      };
+
+      securityService.applySecurityFilters(query, execId, 'executive');
+      securityService.sanitizeFilters(query, execId, 'executive', {
+        validStageNames: ['Prospecto', 'Calificado'],
+        question: 'monto de oportunidades en prospecto',
+        username: 'Hector Esparza',
+      });
+
+      expect(query.filters).toEqual([
+        { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+        { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [execId] },
+        { member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] },
+      ]);
+    });
+
+    it('should strip unrequested LLM limit (e.g. 100) while preserving explicit user limits ("top 5")', () => {
+      const adminId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+      const unboundedQuery: any = {
+        measures: ['Oportunidades.montoTotalMxnSum'],
+        dimensions: ['Oportunidades.nombreProyecto', 'Etapas.nombre'],
+        filters: [{ member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] }],
+        limit: 100,
+      };
+
+      securityService.sanitizeFilters(unboundedQuery, adminId, 'admin', {
+        question: 'oportunidades en prospecto',
+      });
+      expect(unboundedQuery.limit).toBeUndefined();
+
+      const topQuery: any = {
+        measures: ['Oportunidades.montoTotalMxnSum'],
+        dimensions: ['Oportunidades.cuentaOCliente'],
+        limit: 5,
+      };
+      securityService.sanitizeFilters(topQuery, adminId, 'admin', {
+        question: 'top 5 clientes por ventas',
+      });
+      expect(topQuery.limit).toBe(5);
+    });
   });
 
   describe('WebchatEntityMatcherService - Multi-Entity & Mapping', () => {
@@ -886,6 +1030,51 @@ describe('Webchat Semantic Layer Updates & Formatter Suite', () => {
       expect(anoAntepasado![0]).toMatch(/^\d{4}-01-01$/);
       expect(anoAntepasado![1]).toMatch(/^\d{4}-12-31$/);
     });
+
+    it('should auto-paginate beyond 100 records using offset when Cube truncates unbounded queries at 100 rows', async () => {
+      const page1 = Array.from({ length: 100 }, (_, i) => ({
+        'Oportunidades.id': `opp-${i + 1}`,
+        'Oportunidades.nombreProyecto': `Proyecto ${i + 1}`,
+        'Etapas.nombre': 'Prospecto',
+      }));
+      const page2 = Array.from({ length: 75 }, (_, i) => ({
+        'Oportunidades.id': `opp-${i + 101}`,
+        'Oportunidades.nombreProyecto': `Proyecto ${i + 101}`,
+        'Etapas.nombre': 'Prospecto',
+      }));
+
+      const originalFetch = global.fetch;
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: page1, annotation: { measures: {}, dimensions: {} } }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: page2, annotation: { measures: {}, dimensions: {} } }),
+        });
+      global.fetch = fetchMock as any;
+
+      try {
+        const res = await cubeExecutor.executeCubeQuery({
+          dimensions: ['Oportunidades.nombreProyecto', 'Etapas.nombre'],
+          filters: [{ member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] }],
+        });
+
+        expect(res.data).toHaveLength(175);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const firstCallBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+        const secondCallBody = JSON.parse(fetchMock.mock.calls[1][1].body);
+        expect(firstCallBody.query.limit).toBe(10000);
+        expect(firstCallBody.query.filters).toEqual([
+          { member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] },
+        ]);
+        expect(secondCallBody.query.offset).toBe(100);
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
   });
 
   describe('WebchatResponseFormatterService - StageType Comparatives & Null Handling', () => {
@@ -957,6 +1146,194 @@ describe('Webchat Semantic Layer Updates & Formatter Suite', () => {
       expect(clean[0]['Tipo de Etapa']).toBe('Abierta / En Pipeline');
       expect(clean[1]['Tipo de Etapa']).toBe('Ganada / Venta Concretada');
       expect(clean[2]['Tipo de Etapa']).toBe('Sin etapa definida');
+    });
+
+    it('should build executive summary WITHOUT numbered text list when omitRowList is true (table mode)', async () => {
+      const rows = Array.from({ length: 175 }, (_, idx) => {
+        if (idx < 40) {
+          return {
+            'Oportunidades.id': `opp-${idx + 1}`,
+            'Oportunidades.nombreProyecto': `Proyecto MXN ${idx + 1}`,
+            'Oportunidades.montoTotal': '10000.00',
+            'Oportunidades.moneda': 'MXN',
+            'Oportunidades.montoTotalMxnSum': '10000.00',
+            'Etapas.nombre': 'Prospecto',
+          };
+        }
+        if (idx < 45) {
+          return {
+            'Oportunidades.id': `opp-${idx + 1}`,
+            'Oportunidades.nombreProyecto': `Proyecto USD ${idx + 1}`,
+            'Oportunidades.montoTotal': '1000.00',
+            'Oportunidades.moneda': 'USD',
+            'Oportunidades.montoTotalMxnSum': '20000.00',
+            'Etapas.nombre': 'Prospecto',
+          };
+        }
+        return {
+          'Oportunidades.id': `opp-${idx + 1}`,
+          'Oportunidades.nombreProyecto': `Proyecto Por Definir ${idx + 1}`,
+          'Oportunidades.montoTotal': '0.00',
+          'Oportunidades.moneda': 'MXN',
+          'Oportunidades.montoTotalMxnSum': '0.00',
+          'Etapas.nombre': 'Prospecto',
+        };
+      });
+
+      const plan: CubeQueryPlan = {
+        intent: 'ANALYTICAL',
+        detectedEntity: 'Oportunidades',
+        cubeQuery: { measures: ['Oportunidades.montoTotalMxnSum'] },
+        responseTemplate: 'El monto total de oportunidades en etapa Prospecto es de {Oportunidades.montoTotalMxnSum}.',
+      };
+
+      const answer = await formatterService.formatResults(
+        'oportunidades en prospecto',
+        rows,
+        plan,
+        undefined,
+        { omitRowList: true },
+      );
+
+      expect(answer).toContain('**175 oportunidades**');
+      expect(answer).toContain('**Prospecto**');
+      expect(answer).toContain('$500,000.00 MXN');
+      expect(answer).toContain('**Con monto cotizado:** 45 oportunidades');
+      expect(answer).toContain('**Monto por definir ($0.00):** 130 oportunidades');
+      expect(answer).toContain('tabla inferior');
+      // Verificar que NO incluya lista numerada duplicada
+      expect(answer).not.toMatch(/^\s*1\.\s+/m);
+      expect(answer).not.toContain('100. Proyecto');
+    });
+  });
+
+  describe('WebchatService - End-to-End Pipeline Regression ("oportunidades en prospecto")', () => {
+    it('should override LLM VAGUE_SEARCH on "oportunidades en prospecto", strip hallucinated admin ejecutivoId, paginate all 175 rows and return executive summary + table only', async () => {
+      const adminId = '3d1d28f1-0a90-42bb-b4d3-63f1acc03601';
+      const mockAiAgent: any = {
+        invokeLanguageModel: jest
+          .fn()
+          // 1) Simular Router LLM degradando "oportunidades en prospecto" a VAGUE_SEARCH con "prospección"
+          .mockResolvedValueOnce(
+            JSON.stringify({
+              thought: 'Búsqueda vaga',
+              intent: 'VAGUE_SEARCH',
+              domain: 'VAGUE_SEARCH',
+              canonicalSearchTerm: 'oportunidades en prospección',
+            }),
+          )
+          // 2) Simular Sub-Agente OPORTUNIDADES inyectando stageType=0, ejecutivoId propio y limit=100
+          .mockResolvedValueOnce(
+            JSON.stringify({
+              thought: 'Oportunidades en prospecto',
+              intent: 'ANALYTICAL',
+              detectedEntity: 'Oportunidades',
+              cubeQuery: {
+                measures: ['Oportunidades.montoTotalMxnSum'],
+                dimensions: [
+                  'Oportunidades.nombreProyecto',
+                  'Oportunidades.cuentaOCliente',
+                  'Oportunidades.montoTotal',
+                  'Oportunidades.moneda',
+                  'Etapas.nombre',
+                ],
+                filters: [
+                  { member: 'Etapas.stageType', operator: 'equals', values: ['0'] },
+                  { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+                  { member: 'Oportunidades.ejecutivoId', operator: 'equals', values: [adminId] },
+                ],
+                limit: 100,
+              },
+              responseTemplate: 'Oportunidades en Prospecto:',
+            }),
+          ),
+        sanitizeJsonOutput: (s: string) => s,
+        getCubeApiToken: jest.fn().mockReturnValue('mock-token'),
+        commitTurnConsumption: jest.fn().mockResolvedValue(null),
+      };
+
+      const security = new WebchatSecurityService();
+      const cubeExec = new WebchatCubeExecutorService(mockAiAgent);
+      const matcher = new WebchatEntityMatcherService(cubeExec, security, { query: jest.fn() } as any);
+      const planner = new WebchatQueryPlannerService(mockAiAgent, matcher);
+      const formatter = new WebchatResponseFormatterService(
+        mockAiAgent,
+        { findOne: jest.fn().mockResolvedValue(null) } as any,
+        { findOne: jest.fn().mockResolvedValue(null) } as any,
+      );
+      const actionExec: any = {
+        getActiveActivityTypeNames: jest.fn().mockResolvedValue(['Llamada', 'Reunión']),
+        getActiveOpportunityStages: jest.fn().mockResolvedValue([
+          { name: 'Prospecto', stageType: 0 },
+          { name: 'Calificado', stageType: 0 },
+          { name: 'Propuesta', stageType: 0 },
+        ]),
+      };
+
+      const service = new WebchatService(
+        mockAiAgent,
+        new WebchatPromptBuilderService(),
+        planner,
+        security,
+        cubeExec,
+        matcher,
+        formatter,
+        actionExec,
+      );
+
+      const page1 = Array.from({ length: 100 }, (_, i) => ({
+        'Oportunidades.id': `opp-${i + 1}`,
+        'Oportunidades.nombreProyecto': `Oportunidad ${i + 1}`,
+        'Oportunidades.cuentaOCliente': 'Cliente Demo',
+        'Oportunidades.montoTotal': i === 0 ? '2650000.00' : '0.00',
+        'Oportunidades.moneda': 'MXN',
+        'Oportunidades.montoTotalMxnSum': i === 0 ? '2650000.00' : '0.00',
+        'Etapas.nombre': 'Prospecto',
+      }));
+      const page2 = Array.from({ length: 75 }, (_, i) => ({
+        'Oportunidades.id': `opp-${i + 101}`,
+        'Oportunidades.nombreProyecto': `Oportunidad ${i + 101}`,
+        'Oportunidades.cuentaOCliente': 'Cliente Demo',
+        'Oportunidades.montoTotal': '0.00',
+        'Oportunidades.moneda': 'MXN',
+        'Oportunidades.montoTotalMxnSum': '0.00',
+        'Etapas.nombre': 'Prospecto',
+      }));
+
+      const originalFetch = global.fetch;
+      const fetchMock = jest
+        .fn()
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ data: page1, annotation: { measures: {}, dimensions: {} } }) })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ data: page2, annotation: { measures: {}, dimensions: {} } }) });
+      global.fetch = fetchMock as any;
+
+      try {
+        const res = await service.processQuery(
+          'oportunidades en prospecto',
+          adminId,
+          'admin',
+          'Jonathan Amador',
+          [],
+        );
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        const cubeBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+        expect(cubeBody.query.limit).toBe(10000);
+        expect(cubeBody.query.filters).toEqual([
+          { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+          { member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] },
+        ]);
+
+        expect(res.data).toHaveLength(175);
+        expect(res.answer).toContain('**175 oportunidades**');
+        expect(res.answer).toContain('**Prospecto**');
+        expect(res.answer).toContain('$2,650,000.00 MXN');
+        expect(res.answer).toContain('**Con monto cotizado:** 1 oportunidad');
+        expect(res.answer).toContain('**Monto por definir ($0.00):** 174 oportunidades');
+        expect(res.answer).not.toMatch(/^\s*1\.\s+/m);
+      } finally {
+        global.fetch = originalFetch;
+      }
     });
   });
 });

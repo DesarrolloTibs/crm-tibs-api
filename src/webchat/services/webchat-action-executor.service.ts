@@ -5366,6 +5366,33 @@ export class WebchatActionExecutorService {
     }
   }
 
+  /**
+   * Obtiene las etapas activas de oportunidades del pipeline para el tenant actual.
+   * Utilizado para inyectar el catálogo real en el subagente de OPORTUNIDADES y sanitizar filtros por etapa.
+   */
+  async getActiveOpportunityStages(): Promise<Array<{ name: string; stageType: number }>> {
+    try {
+      const stages = await this.stageRepo.find({
+        where: { blnstatus: true },
+        select: ['strname', 'stage_type', 'display_order'],
+        order: { display_order: 'ASC' },
+      });
+      const seen = new Set<string>();
+      const result: Array<{ name: string; stageType: number }> = [];
+      for (const s of stages) {
+        if (!s?.strname) continue;
+        const key = s.strname.trim().toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        result.push({ name: s.strname.trim(), stageType: Number(s.stage_type ?? 0) });
+      }
+      return result;
+    } catch (err: any) {
+      this.logger.warn(`[WebchatActionExecutor] Error obteniendo etapas activas de oportunidades: ${err.message}`);
+      return [];
+    }
+  }
+
   async resolveClientWithScore(hint: string): Promise<{ item: Client | null; score: number }> {
     if (!hint) return { item: null, score: 0 };
     const clean = hint.replace(/^["']|["']$/g, '').trim();

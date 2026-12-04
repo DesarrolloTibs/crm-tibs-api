@@ -358,19 +358,36 @@ export class WebchatEntityMatcherService {
         }
       }
 
-      // 5. Buscar en Oportunidades con inmunidad a acentos
-      const oppConditions = searchTermsToUse.map((_, i) => `${trCol('"nombreProyecto"')} ILIKE $${i + 1}`).join(' AND ');
-      const oppParams: any[] = searchTermsToUse.map(t => `%${t}%`);
+      const domainFillerStopwords = new Set([
+        'oportunidad', 'oportunidades', 'proyecto', 'proyectos', 'cotizacion', 'cotizaciones',
+        'ticket', 'tickets', 'incidencia', 'incidencias', 'folio',
+        'monto', 'total', 'valor', 'etapa', 'fase', 'estado',
+        'en', 'de', 'del', 'la', 'las', 'el', 'los', 'un', 'una', 'con', 'por', 'para',
+        'cuanto', 'cuantos', 'cuantas', 'cual', 'cuales',
+      ]);
+
+      // 5. Buscar en Oportunidades con inmunidad a acentos (usando columnas reales snake_case y etapa)
+      const oppFilteredTerms = searchTermsToUse.filter(t => !domainFillerStopwords.has(t));
+      const effectiveOppTerms = oppFilteredTerms.length > 0 ? oppFilteredTerms : searchTermsToUse;
+      const oppConditions = effectiveOppTerms
+        .map(
+          (_, i) =>
+            `(${trCol('o.nombre_proyecto')} ILIKE $${i + 1} OR ${trCol("COALESCE(o.empresa, '')")} ILIKE $${i + 1} OR ${trCol("COALESCE(s.strname, '')")} ILIKE $${i + 1})`,
+        )
+        .join(' AND ');
+      const oppParams: any[] = effectiveOppTerms.map(t => `%${t}%`);
       let oppQuery = `
-        SELECT id, "nombreProyecto", "montoTotal", moneda, "clienteId", "ejecutivoId"
-        FROM "${tenantSchema}".opportunities
-        WHERE ${oppConditions}
+        SELECT o.id, o.nombre_proyecto AS "nombreProyecto", o.empresa, o.monto_total AS "montoTotal",
+               o.moneda, o.cliente_id AS "clienteId", o.ejecutivo_id AS "ejecutivoId", s.strname AS "etapaNombre"
+        FROM "${tenantSchema}".opportunities o
+        LEFT JOIN "${tenantSchema}".tblstagescatalog s ON o.stage_id = s.id
+        WHERE COALESCE(o.archived, false) = false AND ${oppConditions}
       `;
       if (isExec && userId) {
         oppParams.push(userId);
-        oppQuery += ` AND "ejecutivoId" = $${oppParams.length}`;
+        oppQuery += ` AND o.ejecutivo_id = $${oppParams.length}`;
       }
-      oppQuery += ` LIMIT 5;`;
+      oppQuery += ` LIMIT 10;`;
 
       const opportunities = await this.dataSource.query(oppQuery, oppParams).catch(() => []);
       for (const o of opportunities) {
@@ -378,35 +395,46 @@ export class WebchatEntityMatcherService {
           entityType: 'Oportunidad',
           id: o.id,
           title: o.nombreProyecto,
-          subtitle: `Monto: $${Number(o.montoTotal || 0).toLocaleString('es-MX')} ${o.moneda || 'MXN'}`,
+          subtitle: `Monto: $${Number(o.montoTotal || 0).toLocaleString('es-MX')} ${o.moneda || 'MXN'}${o.etapaNombre ? ` | Etapa: ${o.etapaNombre}` : ''}`,
           details: {
             montoTotal: o.montoTotal,
             moneda: o.moneda,
+            etapa: o.etapaNombre,
           },
           raw: {
             'Oportunidades.id': o.id,
             'Oportunidades.nombreProyecto': o.nombreProyecto,
+            'Oportunidades.cuentaOCliente': o.empresa || undefined,
             'Oportunidades.montoTotal': o.montoTotal,
             'Oportunidades.moneda': o.moneda,
+            'Etapas.nombre': o.etapaNombre || undefined,
           },
         });
       }
 
-      // 6. Buscar en Tickets con inmunidad a acentos
-      const ticketConditions = searchTermsToUse.map((_, i) =>
-        `(${trCol('titulo')} ILIKE $${i + 1} OR ${trCol('"contactName"')} ILIKE $${i + 1})`
-      ).join(' AND ');
-      const ticketParams: any[] = searchTermsToUse.map(t => `%${t}%`);
+      // 6. Buscar en Tickets con inmunidad a acentos (usando columnas reales snake_case)
+      const ticketFilteredTerms = searchTermsToUse.filter(t => !domainFillerStopwords.has(t));
+      const effectiveTicketTerms = ticketFilteredTerms.length > 0 ? ticketFilteredTerms : searchTermsToUse;
+      const ticketConditions = effectiveTicketTerms
+        .map(
+          (_, i) =>
+            `(${trCol('t.strtitle')} ILIKE $${i + 1} OR ${trCol('COALESCE(t."contactName", \'\')')} ILIKE $${i + 1} OR ${trCol("COALESCE(ts.strname, '')")} ILIKE $${i + 1})`,
+        )
+        .join(' AND ');
+      const ticketParams: any[] = effectiveTicketTerms.map(t => `%${t}%`);
       let ticketQuery = `
-        SELECT id, "ticketNumber", titulo, "tipoIncidencia", "contactName", "responsableId"
-        FROM "${tenantSchema}".tickets
-        WHERE ${ticketConditions}
+        SELECT t.id, t.ticket_number AS "ticketNumber", t.strtitle AS titulo,
+               t.tipo_incidencia AS "tipoIncidencia", t."contactName", t.responsable_id AS "responsableId",
+               ts.strname AS "etapaNombre"
+        FROM "${tenantSchema}".tickets t
+        LEFT JOIN "${tenantSchema}".ticket_stages ts ON t.stage_id = ts.id
+        WHERE COALESCE(t.archived, false) = false AND ${ticketConditions}
       `;
       if (isExec && userId) {
         ticketParams.push(userId);
-        ticketQuery += ` AND "responsableId" = $${ticketParams.length}`;
+        ticketQuery += ` AND t.responsable_id = $${ticketParams.length}`;
       }
-      ticketQuery += ` LIMIT 5;`;
+      ticketQuery += ` LIMIT 10;`;
 
       const tickets = await this.dataSource.query(ticketQuery, ticketParams).catch(() => []);
       for (const t of tickets) {
@@ -426,6 +454,7 @@ export class WebchatEntityMatcherService {
             'Tickets.titulo': t.titulo,
             'Tickets.tipoIncidencia': t.tipoIncidencia,
             'Tickets.contactName': t.contactName,
+            'EtapasTicket.nombre': t.etapaNombre || undefined,
           },
         });
       }

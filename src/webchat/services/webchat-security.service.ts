@@ -151,10 +151,165 @@ export class WebchatSecurityService {
     cubeQuery: CubeQuery | undefined,
     userId: string,
     userRole: string,
-    options?: { validActivityTypes?: string[] },
+    options?: {
+      validActivityTypes?: string[];
+      validStageNames?: string[];
+      question?: string;
+      username?: string;
+    },
   ): void {
-    if (!cubeQuery || !cubeQuery.filters) return;
-    cubeQuery.filters = this.sanitizeFilterList(cubeQuery.filters, userId, userRole, options);
+    if (!cubeQuery) return;
+    if (cubeQuery.filters) {
+      cubeQuery.filters = this.sanitizeFilterList(cubeQuery.filters, userId, userRole, options);
+    }
+    this.rescueExplicitOpportunityStageFilter(cubeQuery, options);
+    this.sanitizeQueryLimit(cubeQuery, options?.question);
+  }
+
+  /**
+   * Verifica si la consulta del usuario solicita explícitamente una cantidad acotada de resultados
+   * ("top 5", "primeros 10", "últimas 3", "dame 5", "siguiente actividad", "última actividad", etc.).
+   * Si el usuario no pidió un límite pero el LLM inyectó uno arbitrario (ej. limit: 100), lo remueve.
+   */
+  hasExplicitLimitInQuestion(question?: string): boolean {
+    if (!question || !question.trim()) return true;
+    const normQ = this.normalizeString(question);
+
+    return (
+      /\b(top\s*\d*|primer[oa]s?\s+\d+|ultim[oa]s?\s+\d+|mejores\s*\d*|principales\s*\d*|peores\s*\d*|(?:dame|muestrame|mostrar|ver|solo|unicamente|maximo|limite(?:\s+de)?)\s+\d+)\b/.test(
+        normQ,
+      ) ||
+      /\b(la\s+siguiente|el\s+siguiente|siguiente\s+actividad|proxima\s+actividad|ultima\s+actividad|actividad\s+mas\s+reciente|mas\s+reciente|mas\s+antigu[oa]|quien\s+(?:tiene|vendio|gano)\s+mas)\b/.test(
+        normQ,
+      )
+    );
+  }
+
+  private sanitizeQueryLimit(cubeQuery: CubeQuery, question?: string): void {
+    if (cubeQuery.limit === undefined || cubeQuery.limit === null) return;
+    if (!question || !question.trim()) return;
+
+    if (!this.hasExplicitLimitInQuestion(question)) {
+      const removed = cubeQuery.limit;
+      delete cubeQuery.limit;
+      this.logger.log(
+        `[WebChat - Sanitize] Límite artificial (${removed}) removido de cubeQuery para devolver la totalidad de registros.`,
+      );
+    }
+  }
+
+  /**
+   * Determina si la consulta del usuario está formulada explícitamente en primera persona singular
+   * ("mis", "tengo", "he vendido", "yo", "a mí") o menciona el propio username del usuario autenticado.
+   * Si no se proporciona `question`, retorna `true` por compatibilidad hacia atrás.
+   */
+  isPersonalFirstPersonQuery(question?: string, username?: string): boolean {
+    if (!question || !question.trim()) return true;
+    const normQ = this.normalizeString(question);
+
+    const firstPersonPattern =
+      /\b(mi|mis|mia|mias|mio|mios|yo|conmigo|tengo|tuve|tendre|vendi|gane|gaste|cotice|cerre|perdi|llevo|atendi|resolvi|agende|programe|registre|cree)\b|\b(?:a|de|para|por)\s+mi\b|\bhe\s+[a-z]{3,}\b|\b(?:asignad[oa]s?\s+a\s+mi|a\s+mi\s+cargo|bajo\s+mi\s+cargo)\b/;
+
+    if (firstPersonPattern.test(normQ)) {
+      return true;
+    }
+
+    if (username && username.trim().length >= 3) {
+      const normUser = this.normalizeString(username);
+      if (normUser.length >= 3 && normQ.includes(normUser)) {
+        return true;
+      }
+      const userTokens = normUser.split(/\s+/).filter(t => t.length >= 3);
+      if (userTokens.length > 0 && userTokens.some(tok => new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(normQ))) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /**
+   * Si el usuario preguntó explícitamente por una etapa específica del pipeline del tenant
+   * (ej. "en etapa de prospecto", "oportunidades en prospecto", "monto en estimación"),
+   * pero el LLM colapsó el filtro al genérico `Etapas.stageType = "0"`, reemplaza/inyecta
+   * el filtro exacto `Etapas.nombre = "<EtapaReal>"`.
+   */
+  private rescueExplicitOpportunityStageFilter(
+    cubeQuery: CubeQuery,
+    options?: { validStageNames?: string[]; question?: string },
+  ): void {
+    if (!options?.question || !options?.validStageNames || options.validStageNames.length === 0) {
+      return;
+    }
+
+    const allMembers = [
+      ...(cubeQuery.measures || []),
+      ...(cubeQuery.dimensions || []),
+      ...(cubeQuery.filters || []).map((f: any) => f?.member).filter(Boolean),
+    ];
+    const touchesOpportunities = allMembers.some(
+      m => typeof m === 'string' && (m.startsWith('Oportunidades.') || m.startsWith('Etapas.')),
+    );
+    if (!touchesOpportunities) return;
+
+    const filters = cubeQuery.filters || [];
+    const alreadyHasStageName = filters.some(
+      (f: any) => typeof f?.member === 'string' && f.member.toLowerCase() === 'etapas.nombre',
+    );
+    if (alreadyHasStageName) return;
+
+    const normQ = this.normalizeString(options.question);
+    // Evitar intervenir en consultas comparativas entre etapas ("abiertas vs ganadas", "comparativa")
+    if (/\b(comparativa|comparar|vs|versus)\b/.test(normQ)) return;
+
+    const genericStatusWords = new Set([
+      'abierta', 'abiertas', 'abierto', 'abiertos',
+      'ganada', 'ganadas', 'ganado', 'ganados',
+      'perdida', 'perdidas', 'perdido', 'perdidos',
+      'cancelada', 'canceladas', 'cerrada', 'cerradas',
+      'activa', 'activas', 'pipeline', 'proceso', 'en proceso', 'curso', 'en curso',
+    ]);
+
+    let matchedStage: string | undefined;
+    // Ordenar etapas de mayor a menor longitud para priorizar nombres compuestos (ej. "Cierre Exitoso")
+    const sortedStages = [...options.validStageNames].sort((a, b) => b.length - a.length);
+
+    for (const stageName of sortedStages) {
+      const normStage = this.normalizeString(stageName);
+      if (!normStage || genericStatusWords.has(normStage)) continue;
+
+      const escaped = normStage.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const explicitStageRegex = new RegExp(
+        `\\b(?:en\\s+(?:la\\s+)?etapa(?:\\s+de)?|etapa(?:\\s+de)?|en\\s+fase(?:\\s+de)?|oportunidades\\s+(?:de\\s+|en\\s+)|proyectos\\s+en|cotizaciones\\s+en|monto\\s+(?:de\\s+oportunidades\\s+)?en|total\\s+en|en)\\s+${escaped}s?\\b`,
+      );
+      if (explicitStageRegex.test(normQ)) {
+        matchedStage = stageName;
+        break;
+      }
+      if (
+        normStage === 'prospecto' &&
+        /\b(?:oportunidades\s+(?:de\s+|en\s+)|en\s+(?:la\s+)?etapa(?:\s+de)?|etapa(?:\s+de)?|en)\s+prospeccion\b/.test(
+          normQ,
+        )
+      ) {
+        matchedStage = stageName;
+        break;
+      }
+    }
+
+    if (!matchedStage) return;
+
+    // Si existía un filtro genérico Etapas.stageType inyectado como sustituto, reemplazarlo por Etapas.nombre
+    const withoutGenericStageType = filters.filter(
+      (f: any) => !(typeof f?.member === 'string' && f.member.toLowerCase() === 'etapas.stagetype'),
+    );
+    withoutGenericStageType.push({
+      member: 'Etapas.nombre',
+      operator: 'equals',
+      values: [matchedStage],
+    });
+    cubeQuery.filters = withoutGenericStageType;
+    this.logger.log(`[WebChat - Sanitize] Filtro de etapa específica rescatado desde consulta: Etapas.nombre = "${matchedStage}"`);
   }
 
   /**
@@ -164,7 +319,12 @@ export class WebchatSecurityService {
     filters: any[],
     userId: string,
     userRole: string,
-    options?: { validActivityTypes?: string[] },
+    options?: {
+      validActivityTypes?: string[];
+      validStageNames?: string[];
+      question?: string;
+      username?: string;
+    },
   ): any[] {
     if (!filters || !Array.isArray(filters)) return [];
 
@@ -282,6 +442,50 @@ export class WebchatSecurityService {
             }
           }
         }
+
+        // Sanitizar filtros en Etapas.nombre:
+        // Validar contra las etapas activas del pipeline del tenant. Si coincide, normalizar al nombre exacto;
+        // si es una categoría semántica genérica ("abiertas", "ganadas", "perdidas"), redirigir a Etapas.stageType.
+        if (lowerMem === 'etapas.nombre' && Array.isArray(filter.values) && filter.values.length > 0) {
+          const rawStageVal = String(filter.values[0] || '').trim();
+          const normStageVal = this.normalizeString(rawStageVal);
+
+          if (options?.validStageNames && options.validStageNames.length > 0) {
+            const matchedStage = options.validStageNames.find(s => {
+              const normS = this.normalizeString(s);
+              return (
+                normS === normStageVal ||
+                normStageVal === `${normS}s` ||
+                normStageVal === `${normS}es` ||
+                `${normStageVal}s` === normS ||
+                `${normStageVal}es` === normS
+              );
+            });
+
+            if (matchedStage) {
+              sanitizedFilters.push({
+                member: 'Etapas.nombre',
+                operator: 'equals',
+                values: [matchedStage],
+              });
+              this.logger.log(`[WebChat - Sanitize] Filtro Etapas.nombre normalizado a etapa activa: "${matchedStage}"`);
+              continue;
+            }
+          }
+
+          if (['abierta', 'abiertas', 'abierto', 'abiertos', 'en proceso', 'pipeline', 'activa', 'activas', 'en curso'].includes(normStageVal)) {
+            sanitizedFilters.push({ member: 'Etapas.stageType', operator: 'equals', values: ['0'] });
+            continue;
+          }
+          if (['ganada', 'ganadas', 'ganado', 'ganados', 'venta', 'ventas', 'cerrada', 'cerradas', 'cierre exitoso'].includes(normStageVal)) {
+            sanitizedFilters.push({ member: 'Etapas.stageType', operator: 'equals', values: ['1'] });
+            continue;
+          }
+          if (['perdida', 'perdidas', 'perdido', 'perdidos', 'cancelada', 'canceladas', 'descartada', 'descartadas', 'cierre perdido'].includes(normStageVal)) {
+            sanitizedFilters.push({ member: 'Etapas.stageType', operator: 'equals', values: ['2'] });
+            continue;
+          }
+        }
       }
 
       // Para ejecutivos: Bloquear cualquier intento de filtrar por la entidad Usuarios
@@ -311,6 +515,12 @@ export class WebchatSecurityService {
             );
 
             if (hasPlaceholder) {
+              if (options?.question && !this.isPersonalFirstPersonQuery(options.question, options.username)) {
+                this.logger.log(
+                  `[WebChat - Sanitize] Placeholder personal en ${filter.member} descartado por ser consulta global de ${userRole}.`,
+                );
+                continue;
+              }
               if (userId && this.isValidUuid(userId)) {
                 sanitizedFilters.push({
                   ...filter,
@@ -327,10 +537,23 @@ export class WebchatSecurityService {
 
             const validUuids = filter.values.filter((v: any) => typeof v === 'string' && this.isValidUuid(v));
             if (validUuids.length > 0) {
+              const isPersonal = this.isPersonalFirstPersonQuery(options?.question, options?.username);
+              const filteredUuids =
+                !isPersonal && userId
+                  ? validUuids.filter((v: string) => v.toLowerCase() !== userId.toLowerCase())
+                  : validUuids;
+
+              if (filteredUuids.length === 0) {
+                this.logger.log(
+                  `[WebChat - Sanitize] Filtro personal autoinyectado (${filter.member} = ${userId}) descartado en consulta global de ${userRole}.`,
+                );
+                continue;
+              }
+
               sanitizedFilters.push({
                 ...filter,
                 operator: 'equals',
-                values: validUuids,
+                values: filteredUuids,
               });
               continue;
             }

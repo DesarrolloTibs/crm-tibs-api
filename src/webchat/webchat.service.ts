@@ -159,7 +159,10 @@ Genera tu respuesta JSON:`;
       }
 
       // 5. Si el Orquestador determina BÚSQUEDA VAGA de 1 o 2 palabras aisladas (persona, empresa, marca)
-      if (classification.intent === 'VAGUE_SEARCH' || classification.domain === 'VAGUE_SEARCH' || (!isRouterAiFirst && this.entityMatcher.isVagueQuery(question))) {
+      if (
+        !this.queryPlanner.isExplicitDomainOrAnalyticalQuery(question) &&
+        (classification.intent === 'VAGUE_SEARCH' || classification.domain === 'VAGUE_SEARCH' || (!isRouterAiFirst && this.entityMatcher.isVagueQuery(question)))
+      ) {
         const vaguePlan: CubeQueryPlan = {
           intent: 'VAGUE_SEARCH',
           canonicalSearchTerm: classification.canonicalSearchTerm || question.trim(),
@@ -170,8 +173,12 @@ Genera tu respuesta JSON:`;
 
       // 6. PASO 2: Invocación del Sub-Agente Especializado del Dominio detectado
       let activeActivityTypes: string[] | undefined;
-      if (classification.domain === 'ACTIVIDADES') {
+      let activeOpportunityStages: Array<{ name: string; stageType: number }> | undefined;
+      if (classification.domain === 'ACTIVIDADES' || classification.domain === 'MULTI_DOMAIN') {
         activeActivityTypes = await this.actionExecutor.getActiveActivityTypeNames();
+      }
+      if (classification.domain === 'OPORTUNIDADES' || classification.domain === 'MULTI_DOMAIN') {
+        activeOpportunityStages = await this.actionExecutor.getActiveOpportunityStages();
       }
 
       const subAgentPrompt = this.promptBuilder.buildDomainPrompt(
@@ -179,7 +186,7 @@ Genera tu respuesta JSON:`;
         userId,
         userRole,
         username,
-        { activeActivityTypes },
+        { activeActivityTypes, activeOpportunityStages },
       );
       const fullSubAgentPrompt = `${subAgentPrompt}
 
@@ -196,13 +203,19 @@ Genera tu respuesta JSON:`;
       this.logger.log(`[WebChat - SubAgent (${classification.domain}) Raw] ${rawSubAgentResponse.substring(0, 300)}`);
 
       // 7. Parsear y estructurar el plan de consulta del sub-agente
-      const queryPlan = this.queryPlanner.parsePlanFromLlm(rawSubAgentResponse, question);
+      let queryPlan = this.queryPlanner.parsePlanFromLlm(rawSubAgentResponse, question, {
+        activeOpportunityStages,
+      });
       const isSubAgentAiFirst = !queryPlan.thought?.includes('Recuperación');
       this.logger.log(`[WebChat - SubAgent (${classification.domain})] [${isSubAgentAiFirst ? 'AI-FIRST' : 'FALLBACK HEURISTICO'}] Intent: ${queryPlan.intent} | Entidad: ${queryPlan.detectedEntity || 'N/A'}`);
       if (classification.dashboardRedirect && !queryPlan.dashboardRedirect) {
         queryPlan.dashboardRedirect = classification.dashboardRedirect;
       }
-      if (classification.canonicalSearchTerm && !queryPlan.canonicalSearchTerm) {
+      if (
+        classification.canonicalSearchTerm &&
+        !queryPlan.canonicalSearchTerm &&
+        !this.queryPlanner.isExplicitDomainOrAnalyticalQuery(classification.canonicalSearchTerm)
+      ) {
         queryPlan.canonicalSearchTerm = classification.canonicalSearchTerm;
       }
 
@@ -232,12 +245,34 @@ Genera tu respuesta JSON:`;
           (queryPlan.cubeQuery.filters && queryPlan.cubeQuery.filters.length > 0)
         ));
 
-      if (!isExplicitQueryPlan && (queryPlan.intent === 'VAGUE_SEARCH' || this.entityMatcher.isVagueQuery(question))) {
+      if (
+        !isExplicitQueryPlan &&
+        !this.queryPlanner.isExplicitDomainOrAnalyticalQuery(question) &&
+        (queryPlan.intent === 'VAGUE_SEARCH' || this.entityMatcher.isVagueQuery(question))
+      ) {
         return await this.handleVagueSearch(question, queryPlan, userId, userRole);
       }
 
+      // Si el sub-agente omitió cubeQuery o devolvió VAGUE_SEARCH para una consulta explícita de módulo CRM, rescatar con plan determinista
+      if (
+        (!queryPlan.cubeQuery || Object.keys(queryPlan.cubeQuery).length === 0) &&
+        (!queryPlan.cubeQueries || queryPlan.cubeQueries.length === 0) &&
+        this.queryPlanner.isExplicitDomainOrAnalyticalQuery(question)
+      ) {
+        const fallbackPlan = this.queryPlanner.buildDomainFallbackPlan(classification.domain, question, {
+          activeOpportunityStages,
+        });
+        if (fallbackPlan) {
+          queryPlan = fallbackPlan;
+        }
+      }
+
       // 11. Ejecutar consulta analítica / específica
-      return await this.handleSpecificOrAnalyticalQuery(question, queryPlan, userId, userRole, { activeActivityTypes });
+      return await this.handleSpecificOrAnalyticalQuery(question, queryPlan, userId, userRole, {
+        activeActivityTypes,
+        activeOpportunityStages,
+        username,
+      });
 
     } catch (error: any) {
       this.logger.error(`[WebChat] Error procesando consulta: ${error.message}`, error.stack);
@@ -307,21 +342,13 @@ Genera tu respuesta JSON:`;
       };
     }
 
-    // 4. Formatear el resumen multi-entidad
+    // 4. Formatear el resumen multi-entidad (sin enviar tabla heterogénea duplicada debajo del listado agrupado)
     let answer = this.responseFormatter.formatMultiEntitySummary(searchTerm, matchItems);
     answer = await this.responseFormatter.resolveStageUuidsInText(answer);
 
-    const cleanData = this.responseFormatter.cleanTableDataForFrontend(
-      matchItems.map(item => item.raw),
-    );
-
     return {
       answer,
-      data: cleanData.length > 0 ? cleanData : matchItems.map(item => ({
-        'Entidad': item.entityType,
-        'Título': item.title,
-        'Detalles': item.subtitle || '—',
-      })),
+      data: [],
       dashboardRedirect: queryPlan.dashboardRedirect,
     };
   }
@@ -334,7 +361,11 @@ Genera tu respuesta JSON:`;
     queryPlan: CubeQueryPlan,
     userId: string,
     userRole: string,
-    options?: { activeActivityTypes?: string[] },
+    options?: {
+      activeActivityTypes?: string[];
+      activeOpportunityStages?: Array<{ name: string; stageType: number }>;
+      username?: string;
+    },
   ): Promise<WebchatResponse> {
     const queriesToExecute = this.queryPlanner.extractAndSplitQueries(queryPlan);
 
@@ -353,6 +384,9 @@ Genera tu respuesta JSON:`;
       this.securityService.applySecurityFilters(q, userId, userRole);
       this.securityService.sanitizeFilters(q, userId, userRole, {
         validActivityTypes: options?.activeActivityTypes,
+        validStageNames: options?.activeOpportunityStages?.map(s => s.name),
+        question,
+        username: options?.username,
       });
 
       if (q.filters) {
@@ -476,11 +510,18 @@ Genera tu respuesta JSON:`;
               };
             }
           } else {
-            return {
-              answer: `No se encontraron oportunidades para "**${fallbackSearchTerm}**".`,
-              data: [],
-              dashboardRedirect: queryPlan.dashboardRedirect,
-            };
+            const directOppMatches = fallbackMatches.filter(fm => fm.entityType === 'Oportunidad');
+            if (directOppMatches.length > 0) {
+              for (const fm of directOppMatches) {
+                allCubeData.push(fm.raw);
+              }
+            } else {
+              return {
+                answer: `No se encontraron oportunidades para "**${fallbackSearchTerm}**".`,
+                data: [],
+                dashboardRedirect: queryPlan.dashboardRedirect,
+              };
+            }
           }
         } else if (queryPlan.detectedEntity === 'Tickets') {
           const orFilters: any[] = [];
@@ -545,6 +586,13 @@ Genera tu respuesta JSON:`;
                 dashboardRedirect: queryPlan.dashboardRedirect,
               };
             }
+          } else {
+            const directTicketMatches = fallbackMatches.filter(fm => fm.entityType === 'Ticket');
+            if (directTicketMatches.length > 0) {
+              for (const fm of directTicketMatches) {
+                allCubeData.push(fm.raw);
+              }
+            }
           }
         }
       }
@@ -552,6 +600,16 @@ Genera tu respuesta JSON:`;
 
     if (allCubeData.length === 0) {
       if (queryPlan.intent === 'ANALYTICAL') {
+        const stageNameFilter = allExecutedFilters.find(
+          (f: any) => f.member === 'Etapas.nombre' && Array.isArray(f.values) && f.values.length > 0,
+        );
+        if (stageNameFilter) {
+          return {
+            answer: `No se encontraron oportunidades activas en la etapa "${stageNameFilter.values[0]}" ($0.00 MXN / 0 oportunidades).`,
+            data: [],
+            dashboardRedirect: queryPlan.dashboardRedirect,
+          };
+        }
         const hasWonStage = allExecutedFilters.some(
           (f: any) => f.member === 'Etapas.stageType' && (f.values?.includes('1') || f.values?.includes(1))
         );
@@ -592,8 +650,38 @@ Genera tu respuesta JSON:`;
       };
     }
 
+    // Sanitizar y embellecer columnas de la tabla para el frontend (remueve ID, estatus, etc.)
+    const cleanTableData = this.responseFormatter.cleanTableDataForFrontend(allCubeData);
+
+    const isComparativeStageSummary =
+      allCubeData.some(
+        row =>
+          row['Etapas.stageType'] !== undefined ||
+          row['stageType'] !== undefined ||
+          row['EtapasTicket.stageType'] !== undefined,
+      ) &&
+      !allCubeData.some(
+        row =>
+          row['Oportunidades.nombreProyecto'] ||
+          row['nombreProyecto'] ||
+          row['Tickets.titulo'] ||
+          row['titulo'] ||
+          row['Actividades.actividad'] ||
+          row['actividad'],
+      );
+
+    // Mostrar la tabla interactiva únicamente cuando existen múltiples filas detalladas/de ranking;
+    // en ese modo el texto presenta un resumen ejecutivo limpio sin repetir la lista numerada encima de la tabla.
+    const shouldRenderTable = !isComparativeStageSummary && cleanTableData.length > 1;
+
     // Formatear respuesta
-    let formattedAnswer = await this.responseFormatter.formatResults(question, allCubeData, queryPlan, aggregatedAnnotation);
+    let formattedAnswer = await this.responseFormatter.formatResults(
+      question,
+      allCubeData,
+      queryPlan,
+      aggregatedAnnotation,
+      { omitRowList: shouldRenderTable },
+    );
     formattedAnswer = this.responseFormatter.deduplicateResponseLines(formattedAnswer);
     formattedAnswer = await this.responseFormatter.resolveStageUuidsInText(formattedAnswer);
 
@@ -606,12 +694,9 @@ Genera tu respuesta JSON:`;
       userRole,
     );
 
-    // Sanitizar y embellecer columnas de la tabla para el frontend (remueve ID, estatus, etc.)
-    const cleanTableData = this.responseFormatter.cleanTableDataForFrontend(allCubeData);
-
     return {
       answer: formattedAnswer,
-      data: cleanTableData,
+      data: shouldRenderTable ? cleanTableData : [],
       dashboardRedirect,
     };
   }

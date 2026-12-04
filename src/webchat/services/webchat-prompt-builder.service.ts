@@ -17,7 +17,8 @@ export class WebchatPromptBuilderService {
 [REGLAS]
 1. Responde SIEMPRE un único JSON válido.
 2. "CONVERSATIONAL": intent/domain "CONVERSATIONAL" y "responseTemplate".
-3. "ACTION_EXECUTION": intent/domain "ACTION_EXECUTION" y "actionPlan": {"action":"createOpportunity"|"modifyOpportunity"|"createActivity"|"modifyActivity"|"createTicket"|"modifyTicket"|"createClient"|"modifyClient"|"createCompany"|"modifyCompany"|"createExpense"|"modifyExpense"|"createProduct"|"modifyProduct","parameters":{...}}
+3. "VAGUE_SEARCH": ÚNICAMENTE para nombres propios aislados (ej. "Acme", "Juan Pérez") SIN palabras de módulos CRM ("oportunidades", "tickets", "clientes", "empresas", "actividades", "gastos", "productos", "etapa", "ventas", "pipeline"). Si menciona un módulo o etapa del CRM aunque no tenga verbo (ej. "oportunidades en prospecto", "tickets abiertos"), usa "ANALYTICAL" con su dominio correspondiente.
+4. "ACTION_EXECUTION": intent/domain "ACTION_EXECUTION" y "actionPlan": {"action":"createOpportunity"|"modifyOpportunity"|"createActivity"|"modifyActivity"|"createTicket"|"modifyTicket"|"createClient"|"modifyClient"|"createCompany"|"modifyCompany"|"createExpense"|"modifyExpense"|"createProduct"|"modifyProduct","parameters":{...}}
    * Client: targetClient,nombre,apellido,correo,telefono,puesto,empresa,categoria("Lead"|"Contacto"|"Cliente"),estatus,ejecutivo.
    * Company: targetCompany,nombre,nuevoNombre,correo,telefono,website,direccion,estatus,ejecutivo.
    * Activity: activity,tipoActividad("Llamada"|"Reunión"|"Demostración"),fecha(YYYY-MM-DD),hora(HH:mm),targetTime/targetDate,newTime/newDate,cliente,empresa,recordatorio. No inventes fecha/hora.
@@ -25,11 +26,13 @@ export class WebchatPromptBuilderService {
    * Ticket: targetTicket(folio/asunto),title,description,tipo_incidencia,priority(1..3),etapa,notasResolucion,cliente,responsable.
    * Product: targetProduct,nombre,nuevoNombre,precioBase,unidadMedida,descripcion,observaciones,status. No inventes nombres genéricos ("Nuevo Producto"); si no dio nombre, omite "nombre".
    * Expense: targetExpense|targetFecha|targetMonto,concepto,monto,fecha(YYYY-MM-DD),cliente O oportunidad(XOR),ejecutivo|usuario. No inventes "nuevo gasto" como concepto ni pongas un "usuario" en "cliente".
-4. MULTI-TURNO/VOZ: Si [HISTORIAL] pidió datos o dicta voz ("arroba"→"@", números→dígitos), usa "ACTION_EXECUTION".
-5. Dashboard: "dashboardRedirect":{"tab":"commercial"|"support","executiveId":"${userId}"}.
+5. MULTI-TURNO/VOZ: Si [HISTORIAL] pidió datos o dicta voz ("arroba"→"@", números→dígitos), usa "ACTION_EXECUTION".
+6. Dashboard: "dashboardRedirect":{"tab":"commercial"|"support","executiveId":"${userId}"}.
 [JSON] {"thought":"Breve","intent":"ANALYTICAL|SPECIFIC_ENTITY|VAGUE_SEARCH|CONVERSATIONAL|ACTION_EXECUTION","domain":"...","canonicalSearchTerm":null,"responseTemplate":null,"actionPlan":null,"dashboardRedirect":null}
 [EJEMPLOS]
 - "Hola" → {"thought":"Saludo","intent":"CONVERSATIONAL","domain":"CONVERSATIONAL","responseTemplate":"¡Hola!"}
+- "Acme" → {"thought":"Nombre propio aislado","intent":"VAGUE_SEARCH","domain":"VAGUE_SEARCH","canonicalSearchTerm":"Acme"}
+- "oportunidades en prospecto" → {"thought":"Consulta de oportunidades por etapa","intent":"ANALYTICAL","domain":"OPORTUNIDADES","actionPlan":null}
 - "carmen jones 8261294210" → {"thought":"C","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createClient","parameters":{"nombre":"Carmen","apellido":"Jones","telefono":"8261294210"}}}
 - "red magic a calificado" → {"thought":"O","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"modifyOpportunity","parameters":{"nombreProyecto":"Red Magic","etapa":"Calificado"}}}
 - "llamada a javier 12 oct 10 am" → {"thought":"A","intent":"ACTION_EXECUTION","domain":"ACTION_EXECUTION","actionPlan":{"action":"createActivity","parameters":{"activity":"Llamar a Javier","tipoActividad":"Llamada","fecha":"2026-10-12","hora":"10:00","cliente":"Javier"}}}
@@ -48,7 +51,10 @@ export class WebchatPromptBuilderService {
     userId: string,
     userRole: string,
     username: string,
-    options?: { activeActivityTypes?: string[] },
+    options?: {
+      activeActivityTypes?: string[];
+      activeOpportunityStages?: Array<{ name: string; stageType: number }>;
+    },
   ): string {
     const baseHeader = this.buildBaseHeader(userId, userRole, username);
     const sharedRules = this.buildSharedRules(userId, userRole);
@@ -56,7 +62,13 @@ export class WebchatPromptBuilderService {
     const todayISO = now.toISOString().split('T')[0];
 
     switch (domain) {
-      case 'OPORTUNIDADES':
+      case 'OPORTUNIDADES': {
+        const activeStages = options?.activeOpportunityStages || [];
+        const stagesCatalogInfo =
+          activeStages.length > 0
+            ? `\n   - Etapas activas reales en el pipeline de este tenant: ${activeStages.map(s => `"${s.name}" (stageType=${s.stageType})`).join(', ')}.`
+            : '';
+
         return `${baseHeader}
 Eres el Sub-Agente Especialista en Ventas y Oportunidades del CRM. Tu tarea es generar el plan de consulta para la Capa Semántica (Cube.dev) enfocado en oportunidades, ventas ganadas, cotizaciones, pipeline y líneas de negocio.
 
@@ -102,8 +114,10 @@ ${sharedRules}
 
 2. **Etapas** (tabla: tblstagescatalog — Nombres y tipos semánticos de etapas de Oportunidades)
    - Measures: count
-   - Dimensions: id, nombre, pipelineId, stageType (tipo numérico: 0=Abierta/En Proceso/Pipeline, 1=Ganada/Venta Concretada/Cierre Exitoso, 2=Perdida/Cancelada)
-   - REGLA CRÍTICA: Para filtrar oportunidades ganadas, perdidas o abiertas, usa SIEMPRE "Etapas.stageType" en lugar del nombre textual de la etapa.
+   - Dimensions: id, nombre, pipelineId, stageType (tipo numérico: 0=Abierta/En Proceso/Pipeline, 1=Ganada/Venta Concretada/Cierre Exitoso, 2=Perdida/Cancelada)${stagesCatalogInfo}
+   - REGLA CRÍTICA DE ETAPAS:
+     * Para categorías generales de estado ("oportunidades abiertas", "en pipeline", "en proceso", "ganadas", "ventas", "perdidas"), usa SIEMPRE "Etapas.stageType" ("0", "1" o "2").
+     * Cuando el usuario pida explícitamente una ETAPA ESPECÍFICA DEL PIPELINE por su nombre (ej: "en etapa de prospecto", "oportunidades en prospecto", "en calificado", "en estimación", "en propuesta", "en negociación"), filtra por { "member": "Etapas.nombre", "operator": "equals", "values": ["<NombreExactoEtapa>"] } en lugar de agrupar todo stageType=0.
 
 3. **LineasNegocio** (tabla: tblbusinesslines — Líneas de negocio del CRM)
    - Measures: count
@@ -206,8 +220,15 @@ ${this.buildResponseJsonSchema()}
 - "oportunidades perdidas" / "proyectos perdidos" / "ventas perdidas" →
   {"thought": "El usuario consulta las oportunidades perdidas (stageType=2) y no archivadas.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.count", "Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.stageType", "operator": "equals", "values": ["2"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}], "order": {"Oportunidades.createdAt": "desc"}}, "responseTemplate": "Oportunidades perdidas registradas:"}
 
-- "cuanto tengo en pipeline" / "oportunidades abiertas" →
-  {"thought": "Monto total consolidado en MXN en oportunidades activas/en proceso (stageType=0) no archivadas.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Oportunidades.descripcion", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.stageType", "operator": "equals", "values": ["0"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}]}, "responseTemplate": "Tienes {Oportunidades.montoTotalMxnSum} en oportunidades abiertas."}`;
+- "cuanto tengo en pipeline" / "mis oportunidades abiertas" →
+  {"thought": "El usuario consulta en primera persona su monto total consolidado en MXN en oportunidades activas/en proceso (stageType=0) no archivadas.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Oportunidades.descripcion", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.stageType", "operator": "equals", "values": ["0"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}, {"member": "Oportunidades.ejecutivoId", "operator": "equals", "values": ["${userId}"]}]}, "responseTemplate": "Tienes {Oportunidades.montoTotalMxnSum} en oportunidades abiertas."}
+
+- "monto de oportunidades en etapa de prospecto" / "oportunidades en prospecto" (Consulta Global sin primera persona) →
+  {"thought": "Consulta global del monto y detalle de oportunidades activas en la etapa específica 'Prospecto' sin filtrar por ejecutivoId porque no está formulada en primera persona.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Oportunidades.descripcion", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.nombre", "operator": "equals", "values": ["Prospecto"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}]}, "responseTemplate": "El monto total de oportunidades en etapa Prospecto es de {Oportunidades.montoTotalMxnSum}."}
+
+- "cuanto hay en oportunidades abiertas" / "oportunidades activas en pipeline" (Consulta Global sin primera persona) →
+  {"thought": "Consulta global del pipeline abierto (stageType=0) sin filtrar por ejecutivoId porque no está formulada en primera persona.", "intent": "ANALYTICAL", "detectedEntity": "Oportunidades", "cubeQuery": {"measures": ["Oportunidades.montoTotalMxnSum"], "dimensions": ["Oportunidades.nombreProyecto", "Oportunidades.descripcion", "Usuarios.username", "Oportunidades.cuentaOCliente", "Oportunidades.montoTotal", "Oportunidades.moneda", "Etapas.nombre"], "filters": [{"member": "Etapas.stageType", "operator": "equals", "values": ["0"]}, {"member": "Oportunidades.archived", "operator": "equals", "values": ["false"]}]}, "responseTemplate": "El monto total en oportunidades abiertas es de {Oportunidades.montoTotalMxnSum}."}`;
+      }
 
       case 'TICKETS':
         return `${baseHeader}
@@ -488,16 +509,26 @@ ${this.buildResponseJsonSchema()}
 
       case 'MULTI_DOMAIN':
       default:
-        return this.buildSystemPrompt(userId, userRole, username);
+        return this.buildSystemPrompt(userId, userRole, username, options);
     }
   }
 
   /**
    * Mantiene el prompt completo unificado para casos multi-dominio complejos o fallback general.
    */
-  buildSystemPrompt(userId: string, userRole: string, username: string): string {
+  buildSystemPrompt(
+    userId: string,
+    userRole: string,
+    username: string,
+    options?: { activeOpportunityStages?: Array<{ name: string; stageType: number }> },
+  ): string {
     const baseHeader = this.buildBaseHeader(userId, userRole, username);
     const sharedRules = this.buildSharedRules(userId, userRole);
+    const activeStages = options?.activeOpportunityStages || [];
+    const stagesCatalogInfo =
+      activeStages.length > 0
+        ? `\n   - Etapas activas reales en el pipeline de este tenant: ${activeStages.map(s => `"${s.name}" (stageType=${s.stageType})`).join(', ')}.`
+        : '';
 
     return `${baseHeader}
 Eres el Asistente de Consultas Analíticas e Inteligencia del CRM. Tu tarea es analizar la pregunta en lenguaje natural, detectar la intención, corregir posibles faltas de ortografía o nombres mal escritos, y generar el plan de consulta adecuado para la Capa Semántica (Cube.dev).
@@ -547,8 +578,10 @@ Clasifica la consulta en uno de los siguientes intents:
 
 2. **Etapas** (tabla: tblstagescatalog — Nombres y tipos semánticos de etapas de Oportunidades)
    - Measures: count
-   - Dimensions: id, nombre, pipelineId, stageType (tipo numérico: 0=Abierta/En Proceso/Pipeline, 1=Ganada/Venta Concretada/Cierre Exitoso, 2=Perdida/Cancelada)
-   - REGLA CRÍTICA: Para filtrar oportunidades ganadas, perdidas o abiertas, usa SIEMPRE "Etapas.stageType" en lugar del nombre textual de la etapa.
+   - Dimensions: id, nombre, pipelineId, stageType (tipo numérico: 0=Abierta/En Proceso/Pipeline, 1=Ganada/Venta Concretada/Cierre Exitoso, 2=Perdida/Cancelada)${stagesCatalogInfo}
+   - REGLA CRÍTICA DE ETAPAS:
+     * Para categorías generales de estado ("oportunidades abiertas", "en pipeline", "en proceso", "ganadas", "ventas", "perdidas"), usa SIEMPRE "Etapas.stageType" ("0", "1" o "2").
+     * Cuando el usuario pida explícitamente una ETAPA ESPECÍFICA DEL PIPELINE por su nombre (ej: "en etapa de prospecto", "oportunidades en prospecto", "en calificado", "en estimación", "en propuesta", "en negociación"), filtra por { "member": "Etapas.nombre", "operator": "equals", "values": ["<NombreExactoEtapa>"] } en lugar de agrupar todo stageType=0.
 
 3. **Empresas** (tabla: companies — Cuentas corporativas o Empresas)
    - Measures: count
@@ -820,16 +853,16 @@ Fecha actual: ${fechaHoy} (${todayISO}) — Hora: ${horaActual} (Ciudad de Méxi
 - NUNCA agregues propiedades de JavaScript como ".length", ".size", ".count" ni subpropiedades no definidas en el schema.
 - En consultas agregadas o comparativas por etapa/estado, ordena por la medida ("Oportunidades.montoTotalMxnSum": "desc") o por la dimensión de estado ("Etapas.stageType": "asc"). JAMÁS agregues "Oportunidades.createdAt" en order si no estás listando registros individuales detallados.
 
-[INSTRUCCIÓN OBLIGATORIA: FILTRADO DE ETAPAS BASADO ÚNICAMENTE EN stageType]
-El filtrado de etapas para Oportunidades y Tickets DEBE basarse ÚNICAMENTE en el campo "stageType":
+[INSTRUCCIÓN OBLIGATORIA: FILTRADO DE ETAPAS (stageType VS Etapas.nombre)]
 1. **Para OPORTUNIDADES / VENTAS**:
    - Ventas cerradas / Ganadas / Facturación (ej: "ventas totales", "ganadas", "clientes por ventas", "cuánto vendí"):
      Usa SIEMPRE: { "member": "Etapas.stageType", "operator": "equals", "values": ["1"] }
-   - Oportunidades abiertas / Pipeline en curso (ej: "en proceso", "pipeline", "abiertas", "propuestas"):
+   - Oportunidades abiertas / Pipeline general en curso (ej: "en proceso", "pipeline", "abiertas"):
      Usa SIEMPRE: { "member": "Etapas.stageType", "operator": "equals", "values": ["0"] }
-   - Oportunidades perdidas (ej: "perdidas", "descartadas"):
+   - Oportunidades perdidas (ej: "perdidas", "descartadas", "canceladas"):
      Usa SIEMPRE: { "member": "Etapas.stageType", "operator": "equals", "values": ["2"] }
-   - NUNCA inventes "Oportunidades.etapa" ni uses nombres de texto como "Cerrada Ganada", ya que los nombres varían por empresa.
+   - Etapa específica del pipeline nombrada explícitamente (ej: "en etapa de prospecto", "en prospecto", "en calificado", "en estimación", "en propuesta", "en negociación"):
+     Usa { "member": "Etapas.nombre", "operator": "equals", "values": ["<NombreEtapa>"] } (nunca inventes el campo "Oportunidades.etapa").
 
 2. **Para TICKETS**:
    - Tickets abiertos / en proceso / pendientes:

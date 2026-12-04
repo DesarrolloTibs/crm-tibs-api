@@ -290,6 +290,59 @@ describe('WebchatQueryPlannerService & PromptBuilder - Módulo de Gastos', () =>
       expect(tktTurn2.actionPlan?.parameters?.title).toBeUndefined();
       expect(tktTurn2.actionPlan?.parameters?.description).toBe('al ingresar muestra error 500 en el login');
     });
+
+    it('debe reclasificar a ANALYTICAL / OPORTUNIDADES si el Router degrada "oportunidades en prospecto" a VAGUE_SEARCH y conservar VAGUE_SEARCH para nombres propios aislados', () => {
+      const misclassified = planner.parseRouterClassification(
+        JSON.stringify({
+          thought: 'Búsqueda vaga',
+          intent: 'VAGUE_SEARCH',
+          domain: 'VAGUE_SEARCH',
+          canonicalSearchTerm: 'oportunidades en prospección',
+        }),
+        'oportunidades en prospecto',
+        [],
+      );
+
+      expect(misclassified.domain).toBe('OPORTUNIDADES');
+      expect(misclassified.intent).toBe('ANALYTICAL');
+      expect(misclassified.canonicalSearchTerm).toBeUndefined();
+
+      const validVague = planner.parseRouterClassification(
+        JSON.stringify({
+          thought: 'Nombre propio aislado',
+          intent: 'VAGUE_SEARCH',
+          domain: 'VAGUE_SEARCH',
+          canonicalSearchTerm: 'Acme',
+        }),
+        'Acme',
+        [],
+      );
+      expect(validVague.domain).toBe('VAGUE_SEARCH');
+      expect(validVague.intent).toBe('VAGUE_SEARCH');
+      expect(validVague.canonicalSearchTerm).toBe('Acme');
+    });
+
+    it('debe recuperar etapa "Prospecto" mediante buildDomainFallbackPlan si el Sub-Agente falla JSON o devuelve VAGUE_SEARCH', () => {
+      const plan = planner.parsePlanFromLlm(
+        JSON.stringify({ intent: 'VAGUE_SEARCH', canonicalSearchTerm: 'oportunidades en prospección' }),
+        'oportunidades en prospecto',
+        { activeOpportunityStages: [{ name: 'Prospecto', stageType: 0 }, { name: 'Calificado', stageType: 0 }] },
+      );
+      expect(plan.intent).toBe('ANALYTICAL');
+      expect(plan.canonicalSearchTerm).toBeUndefined();
+
+      const fallback = planner.parsePlanFromLlm(
+        'texto plano no json',
+        'oportunidades en prospecto',
+        { activeOpportunityStages: [{ name: 'Prospecto', stageType: 0 }, { name: 'Calificado', stageType: 0 }] },
+      );
+      expect(fallback.intent).toBe('ANALYTICAL');
+      expect(fallback.detectedEntity).toBe('Oportunidades');
+      expect(fallback.cubeQuery?.filters).toEqual([
+        { member: 'Oportunidades.archived', operator: 'equals', values: ['false'] },
+        { member: 'Etapas.nombre', operator: 'equals', values: ['Prospecto'] },
+      ]);
+    });
   });
 
   describe('WebchatPromptBuilderService.buildRouterPrompt', () => {
@@ -300,6 +353,7 @@ describe('WebchatQueryPlannerService & PromptBuilder - Módulo de Gastos', () =>
       expect(routerPrompt).toContain('createProduct');
       expect(routerPrompt).toContain('modifyProduct');
       expect(routerPrompt).toContain('modifyTicket');
+      expect(routerPrompt).toContain('oportunidades en prospecto');
       expect(routerPrompt.length).toBeLessThan(5000);
     });
   });
