@@ -28,6 +28,18 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PipelinesGateway } from '../pipelines/pipelines.gateway';
 import { TenantContextService } from 'src/tenancy/tenant-context.service';
 
+export function convertProductsPrice(
+  productsPriceSum: number,
+  moneda?: string | null,
+  tipoCambio?: number | null,
+): number {
+  const rate = Number(tipoCambio);
+  if (moneda === 'USD' && rate > 0) {
+    return productsPriceSum / rate;
+  }
+  return productsPriceSum;
+}
+
 @Injectable()
 export class OpportunitiesService implements OnModuleInit {
   private readonly logger = new Logger('OpportunitiesService');
@@ -78,6 +90,14 @@ export class OpportunitiesService implements OnModuleInit {
     }
   }
 
+  private convertProductsPrice(
+    productsPriceSum: number,
+    moneda?: string | null,
+    tipoCambio?: number | null,
+  ): number {
+    return convertProductsPrice(productsPriceSum, moneda, tipoCambio);
+  }
+
   async create(createOpportunityDto: CreateOpportunityDto, user?: User): Promise<Opportunity> {
     const { contactIds, productIds, productItems, ...dtoWithoutContacts } = createOpportunityDto;
     delete (dtoWithoutContacts as any).stage_entered_at;
@@ -108,10 +128,11 @@ export class OpportunitiesService implements OnModuleInit {
       }
     }
 
-    let convertedProductsPrice = productsPriceSum;
-    if (dtoWithoutContacts.moneda === 'USD' && dtoWithoutContacts.tipoCambio && Number(dtoWithoutContacts.tipoCambio) > 0) {
-      convertedProductsPrice = productsPriceSum / Number(dtoWithoutContacts.tipoCambio);
-    }
+    const convertedProductsPrice = this.convertProductsPrice(
+      productsPriceSum,
+      dtoWithoutContacts.moneda,
+      dtoWithoutContacts.tipoCambio,
+    );
 
     let total = (Number(dtoWithoutContacts.monto_licenciamiento) || 0) + (Number(dtoWithoutContacts.monto_servicios) || 0) + convertedProductsPrice;
     if (total === 0 && Number(dtoWithoutContacts.monto_total) > 0) {
@@ -238,8 +259,11 @@ export class OpportunitiesService implements OnModuleInit {
     if (opportunityData.cliente_id && !isUuid(opportunityData.cliente_id)) {
       throw new BadRequestException('El ID de Cliente no tiene un formato UUID válido.');
     }
-    if (opportunityData.ejecutivo_id && !isUuid(opportunityData.ejecutivo_id)) {
-      throw new BadRequestException('El ID de Ejecutivo no tiene un formato UUID válido.');
+    if (opportunityData.ejecutivo_id) {
+      if (!isUuid(opportunityData.ejecutivo_id)) {
+        throw new BadRequestException('El ID de Ejecutivo no tiene un formato UUID válido.');
+      }
+      await this.usersService.assertActiveUser(opportunityData.ejecutivo_id);
     }
 
     const opportunity = this.opportunityRepository.create({
@@ -484,6 +508,9 @@ export class OpportunitiesService implements OnModuleInit {
     const isStageChanged = updateOpportunityDto.stage_id !== undefined && updateOpportunityDto.stage_id !== existingOpportunity.stage_id;
     const isPipelineChanged = updateOpportunityDto.pipeline_id !== undefined && updateOpportunityDto.pipeline_id !== existingOpportunity.pipeline_id;
     const isEjecutivoChanged = updateOpportunityDto.ejecutivo_id !== undefined && updateOpportunityDto.ejecutivo_id !== existingOpportunity.ejecutivo_id;
+    if (isEjecutivoChanged && updateOpportunityDto.ejecutivo_id) {
+      await this.usersService.assertActiveUser(updateOpportunityDto.ejecutivo_id);
+    }
     const isClienteChanged = updateOpportunityDto.cliente_id !== undefined && updateOpportunityDto.cliente_id !== existingOpportunity.cliente_id;
     const isCompanyChanged = updateOpportunityDto.companyId !== undefined && updateOpportunityDto.companyId !== existingOpportunity.companyId;
     const isLineaNegocioChanged = updateOpportunityDto.linea_negocio_id !== undefined && updateOpportunityDto.linea_negocio_id !== existingOpportunity.linea_negocio_id;
@@ -609,9 +636,13 @@ export class OpportunitiesService implements OnModuleInit {
       }, 0);
     }
 
-    let convertedProductsPrice = productsPriceSum;
     const currentMoneda = opportunity.moneda !== undefined ? opportunity.moneda : existingOpportunity.moneda;
     const currentTipoCambio = opportunity.tipoCambio !== undefined ? opportunity.tipoCambio : existingOpportunity.tipoCambio;
+    const convertedProductsPrice = this.convertProductsPrice(
+      productsPriceSum,
+      currentMoneda,
+      currentTipoCambio,
+    );
 
     let total = (Number(opportunity.monto_licenciamiento ?? existingOpportunity.monto_licenciamiento) || 0) + (Number(opportunity.monto_servicios ?? existingOpportunity.monto_servicios) || 0) + convertedProductsPrice;
     if (total === 0 && Number(updateOpportunityDto.monto_total) > 0) {

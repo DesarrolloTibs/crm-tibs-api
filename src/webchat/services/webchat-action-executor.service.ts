@@ -5624,7 +5624,7 @@ export class WebchatActionExecutorService {
     const rawTrimmed = normalizeSpokenSpanishText(hint).trim();
     const cleanRaw = rawTrimmed.toLowerCase();
     if (this.isValidUuid(cleanRaw)) {
-      return this.usersService.findOneById(cleanRaw).catch(() => null);
+      return this.usersService.assertActiveUser(cleanRaw).catch(() => null);
     }
     const all: User[] = (await this.usersService.findAllActive().catch(() => [])) || [];
     const stripAccents = (s: string) =>

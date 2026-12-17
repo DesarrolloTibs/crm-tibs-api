@@ -86,6 +86,53 @@ export class UsersService implements OnModuleInit {
   }
 
   private static checkedSchemas = new Set<string>();
+  private static activeStatusCache = new Map<string, { active: boolean; expiresAt: number }>();
+  private static readonly ACTIVE_CACHE_TTL_MS = 15_000;
+
+  private invalidateUserActiveCache(userId: string, schema?: string): void {
+    if (schema) {
+      UsersService.activeStatusCache.delete(`${schema}:${userId}`);
+      return;
+    }
+    for (const key of UsersService.activeStatusCache.keys()) {
+      if (key.endsWith(`:${userId}`)) {
+        UsersService.activeStatusCache.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Verifica si el usuario de un token JWT sigue activo en su esquema de origen.
+   */
+  async isUserActiveCached(userId: string, tenantSchema = 'public'): Promise<boolean> {
+    if (!userId) return false;
+    const schema = tenantSchema || 'public';
+    if (schema !== 'public' && !TenantContextService.validateSchemaName(schema)) {
+      return false;
+    }
+
+    const cacheKey = `${schema}:${userId}`;
+    const now = Date.now();
+    const cached = UsersService.activeStatusCache.get(cacheKey);
+    if (cached && now < cached.expiresAt) {
+      return cached.active;
+    }
+
+    if (schema !== 'public') {
+      await this.ensureTenantUserColumns(schema);
+    }
+
+    const rows = await this.dataSource.query(
+      `SELECT "isActive" FROM "${schema}".users WHERE id::text = $1 LIMIT 1`,
+      [userId],
+    );
+    const active = Boolean(rows && rows.length > 0 && rows[0].isActive !== false);
+    UsersService.activeStatusCache.set(cacheKey, {
+      active,
+      expiresAt: now + UsersService.ACTIVE_CACHE_TTL_MS,
+    });
+    return active;
+  }
 
   private async ensureTenantUserColumns(tenantSchema: string) {
     if (!tenantSchema || tenantSchema === 'public' || !TenantContextService.validateSchemaName(tenantSchema) || UsersService.checkedSchemas.has(tenantSchema)) return;
@@ -159,6 +206,45 @@ export class UsersService implements OnModuleInit {
     if (suRows.length > 0) return suRows[0] as User;
 
     throw new NotFoundException('Usuario no encontrado');
+  }
+
+  /**
+   * Verifica que un usuario exista en el esquema activo y esté habilitado (`isActive !== false`).
+   */
+  async assertActiveUser(userId: string): Promise<User> {
+    const tenantSchema = TenantContextService.getTenantSchema() || 'public';
+    if (tenantSchema !== 'public') {
+      if (!TenantContextService.validateSchemaName(tenantSchema)) {
+        throw new BadRequestException(`Esquema de organización inválido '${tenantSchema}'.`);
+      }
+      await this.ensureTenantUserColumns(tenantSchema);
+      const rows = await this.dataSource.query(
+        `SELECT id, username, email, role, "isActive", "profileImageUrl"
+         FROM "${tenantSchema}".users
+         WHERE id::text = $1 AND LOWER(role::text) != 'superadmin'
+         LIMIT 1`,
+        [userId],
+      );
+      if (!rows || rows.length === 0) {
+        throw new NotFoundException(`El usuario con ID "${userId}" no existe en la organización.`);
+      }
+      if (rows[0].isActive === false) {
+        throw new BadRequestException(`El usuario "${rows[0].username}" se encuentra inactivo y no puede ser asignado.`);
+      }
+      return rows[0] as User;
+    }
+
+    const suRows = await this.dataSource.query(
+      `SELECT id, username, email, role, "isActive" FROM public.users WHERE id::text = $1 LIMIT 1`,
+      [userId],
+    );
+    if (!suRows || suRows.length === 0) {
+      throw new NotFoundException(`El usuario con ID "${userId}" no existe.`);
+    }
+    if (suRows[0].isActive === false) {
+      throw new BadRequestException(`El usuario "${suRows[0].username}" se encuentra inactivo y no puede ser asignado.`);
+    }
+    return suRows[0] as User;
   }
 
   async create(userData: CreateUserDto, currentUser?: User): Promise<User> {
@@ -238,6 +324,7 @@ export class UsersService implements OnModuleInit {
         `UPDATE public.users SET ${setClauses.join(', ')} WHERE id::text = $${values.length} AND LOWER(role::text) = 'superadmin'`,
         values
       );
+      this.invalidateUserActiveCache(id, 'public');
       return this.findOneById(id);
     }
 
@@ -265,6 +352,7 @@ export class UsersService implements OnModuleInit {
         values
       );
     }
+    this.invalidateUserActiveCache(id, tenantSchema);
     return this.findOneById(id);
   }
 
@@ -275,6 +363,7 @@ export class UsersService implements OnModuleInit {
         `UPDATE public.users SET "isActive" = $1 WHERE id::text = $2 AND LOWER(role::text) = 'superadmin'`,
         [updateUserStatusDto.isActive, id]
       );
+      this.invalidateUserActiveCache(id, 'public');
       return this.findOneById(id);
     }
     if (!TenantContextService.validateSchemaName(tenantSchema)) {
@@ -285,6 +374,7 @@ export class UsersService implements OnModuleInit {
       `UPDATE "${tenantSchema}".users SET "isActive" = $1 WHERE id::text = $2`,
       [updateUserStatusDto.isActive, id]
     );
+    this.invalidateUserActiveCache(id, tenantSchema);
     return this.findOneById(id);
   }
 
@@ -331,11 +421,13 @@ export class UsersService implements OnModuleInit {
         `DELETE FROM public.users WHERE id::text = $1 AND role = 'superadmin'`,
         [id]
       );
+      this.invalidateUserActiveCache(id, 'public');
     } else if (TenantContextService.validateSchemaName(tenantSchema)) {
       await this.dataSource.query(
         `DELETE FROM "${tenantSchema}".users WHERE id::text = $1`,
         [id]
       );
+      this.invalidateUserActiveCache(id, tenantSchema);
     } else {
       throw new BadRequestException(`Esquema de organización inválido '${tenantSchema}'.`);
     }

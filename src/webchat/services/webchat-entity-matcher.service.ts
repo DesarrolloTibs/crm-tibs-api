@@ -139,6 +139,11 @@ export class WebchatEntityMatcherService {
             operator: 'contains',
             values: [cleanSearch],
           },
+          {
+            member: 'Usuarios.status',
+            operator: 'equals',
+            values: ['true'],
+          },
         ],
         limit: 5,
       });
@@ -332,7 +337,7 @@ export class WebchatEntityMatcherService {
         const userQuery = `
           SELECT id, username, email, role, "isActive"
           FROM "${tenantSchema}".users
-          WHERE ${userConditions}
+          WHERE (${userConditions}) AND "isActive" = true AND LOWER(role::text) != 'superadmin'
           LIMIT 5;
         `;
         const users = await this.dataSource.query(userQuery, userParams).catch(() => []);

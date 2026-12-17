@@ -424,6 +424,7 @@ describe('Bloque 2 - Core CRM DTOs, RBAC, Services & AI Tool Compatibility', () 
         { emitTicketCreated: jest.fn(), emitTicketUpdated: jest.fn() } as any,
         { create: jest.fn() } as any,
         { createAndSendNotification: jest.fn() } as any,
+        { assertActiveUser: jest.fn() } as any,
       );
 
       await expect(

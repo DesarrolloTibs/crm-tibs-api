@@ -270,13 +270,13 @@ export class ReportsService implements OnModuleInit {
     }
     const activities = await actQb.orderBy('activity.date', 'DESC').getMany();
 
-    // 6. Fetch all executives list (only for Admin to populate dashboard filters)
+    // 6. Fetch active executives list (only for Admin to populate dashboard filters)
     let executives: Partial<User>[] = [];
     if (isAdmin) {
-      executives = await this.userRepository.find({
-        select: ['id', 'username', 'email', 'role'],
-        order: { username: 'ASC' },
-      });
+      const activeUsers = await this.usersService.findAllActive();
+      executives = activeUsers
+        .map(({ id, username, email, role }) => ({ id, username, email, role }))
+        .sort((a, b) => (a.username || '').localeCompare(b.username || ''));
     }
 
     return {

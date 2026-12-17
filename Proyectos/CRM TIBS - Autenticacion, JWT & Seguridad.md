@@ -77,11 +77,11 @@ Al autenticarse con éxito en `AuthService.login()`, el sistema genera dos token
 
 ### 2.4. JwtStrategy (`src/auth/jwt.strategy.ts`)
 * Configurada para extraer el token desde el encabezado estándar: `ExtractJwt.fromAuthHeaderAsBearerToken()`.
-* Valida la firma del token y que no haya expirado (`ignoreExpiration: false`).
+* Valida la firma, expiración (`ignoreExpiration: false`), tipo de token (`payload.type === 'access'` cuando existe) y que el usuario siga activo mediante `UsersService.isUserActiveCached(payload.sub, tenant)` (retornando `401 Unauthorized` si el usuario está inactivo o su esquema falló).
 * Inyecta el usuario decodificado en `req.user` con `{ id, userId, username, role, tenant }`.
 
 ### 2.5. Autenticación en WebSockets (Gateways Socket.IO)
-Los gateways en tiempo real (`NotificationsGateway`, `ConversationsGateway`) aceptan y validan el token JWT tanto en el objeto de autenticación `client.handshake.auth.token` como en `client.handshake.headers.authorization`, asegurando la procedencia legítima de las conexiones antes de unirlas a salas privadas de usuario.
+Los gateways en tiempo real (`ConversationsGateway`, `NotificationsGateway`, `ActivitiesGateway`, `PipelinesGateway` y `TicketsGateway`) validan el token JWT de forma síncrona mediante `authenticateTenantSocket` (`src/common/utils/ws-tenant.util.ts`) tanto en `client.handshake.auth.token` como en `client.handshake.headers.authorization` o query string, asegurando la firma, rol y aislamiento de salas multi-tenant (`tenant:*`, `user:*`) (la verificación de usuario activo `isUserActiveCached` opera en los endpoints HTTP vía `JwtStrategy`).
 
 ---
 
@@ -100,14 +100,14 @@ Los gateways en tiempo real (`NotificationsGateway`, `ConversationsGateway`) ace
 ---
 
 ## 4. Estrategia de Rate Limiting (`@nestjs/throttler`)
-Para mitigar ataques de denegación de servicio (DoS) y fuerza bruta en credenciales, la aplicación implementa niveles de protección estratificada:
+Para mitigar ataques de denegación de servicio (DoS) y fuerza bruta en credenciales, la aplicación configura `app.set('trust proxy', 1)` en `src/main.ts` (para respetar la IP real del cliente detrás de Nginx) e implementa niveles de protección estratificada:
 
 | Nombre del Throttler | TTL (Tiempo de Ventana) | Límite de Peticiones | Ámbito de Aplicación |
 | :--- | :---: | :---: | :--- |
-| **`default`** | 60 segundos | 5,000 req | Endpoints generales autenticados de negocio. |
+| **`default`** | 60 segundos | 500 req | Endpoints generales autenticados de negocio. |
 | **`auth`** | 60 segundos | 10 req | Endpoints sensibles de autenticación (`/api/auth/login`, `/forgot-password`). |
 | **`auth.refresh`** | 60 segundos | 30 req | Endpoint de renovación de sesión (`/api/auth/refresh`). |
-| **`webhook`** | 60 segundos | 1,000 req | Webhooks entrantes de IA y webchat. |
+| **`webhook`** | 60 segundos | 200 req | Webhooks entrantes de IA y webchat. |
 
 ---
 

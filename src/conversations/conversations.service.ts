@@ -1640,6 +1640,10 @@ export class ConversationsService {
       throw new NotFoundException(`El usuario con ID o nombre '${cleanTargetId}' no existe en el sistema.`);
     }
 
+    if (newUser && newUser.isActive === false) {
+      throw new BadRequestException(`El usuario "${newUser.username}" se encuentra inactivo y no puede ser asignado.`);
+    }
+
     const finalTargetId = newUser ? newUser.id : cleanTargetId;
 
     // Sincronizar triggerUser a la tabla de usuarios local si es SuperAdmin global

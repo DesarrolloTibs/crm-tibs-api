@@ -13,6 +13,7 @@ import { TicketsGateway } from './tickets.gateway';
 import { TicketInteractionsService } from '../ticket-interactions/ticket-interactions.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { TenantContextService } from '../tenancy/tenant-context.service';
+import { UsersService } from '../users/users.service';
 
 @Injectable()
 export class TicketsService {
@@ -28,6 +29,7 @@ export class TicketsService {
     private readonly ticketsGateway: TicketsGateway,
     private readonly ticketInteractionsService: TicketInteractionsService,
     private readonly notificationsService: NotificationsService,
+    private readonly usersService: UsersService,
   ) {}
 
   async create(createTicketDto: CreateTicketDto, user?: User): Promise<Ticket> {
@@ -135,11 +137,7 @@ export class TicketsService {
     }
 
     if (createTicketDto.responsable_id) {
-      const userRepo = this.ticketRepository.manager.getRepository(User);
-      const assignedAgent = await userRepo.findOne({ where: { id: createTicketDto.responsable_id } });
-      if (!assignedAgent) {
-        throw new NotFoundException(`El usuario responsable con ID "${createTicketDto.responsable_id}" no existe.`);
-      }
+      const assignedAgent = await this.usersService.assertActiveUser(createTicketDto.responsable_id);
       ticket.responsable_id = assignedAgent.id;
     }
 
@@ -258,11 +256,7 @@ export class TicketsService {
       const oldAgentName = ticket.responsable ? ticket.responsable.username : 'Sin asignar';
       let newAgentName = 'Sin asignar';
       if (updateTicketDto.responsable_id) {
-        const userRepo = this.ticketRepository.manager.getRepository(User);
-        const newAgent = await userRepo.findOne({ where: { id: updateTicketDto.responsable_id } });
-        if (!newAgent) {
-          throw new NotFoundException(`El usuario responsable con ID "${updateTicketDto.responsable_id}" no existe.`);
-        }
+        const newAgent = await this.usersService.assertActiveUser(updateTicketDto.responsable_id);
         newAgentName = newAgent.username;
         ticket.responsable = newAgent;
       } else {

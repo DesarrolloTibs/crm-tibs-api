@@ -54,17 +54,17 @@ import { CalendarIntegrationsModule } from './calendar-integrations/calendar-int
       {
         name: 'default',
         ttl: 60000,   // 1 minuto
-        limit: 5000,   // 500 req/min para endpoints autenticados en desarrollo/producción
+        limit: 500,   // 500 req/min para endpoints autenticados
       },
       {
         name: 'auth',
         ttl: 60000,
-        limit: 1000,    // 10 req/min para endpoints de autenticación sensibles
+        limit: 10,    // 10 req/min para endpoints de autenticación sensibles
       },
       {
         name: 'webhook',
         ttl: 60000,
-        limit: 1000,   // 200 req/min para webhooks de IA (webchat)
+        limit: 200,   // 200 req/min para webhooks de IA (webchat)
       },
     ]),
     TypeOrmModule.forRootAsync({

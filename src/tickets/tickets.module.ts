@@ -12,6 +12,7 @@ import { HelpdesksController } from './helpdesks.controller';
 import { TicketsGateway } from './tickets.gateway';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { TicketInteractionsModule } from '../ticket-interactions/ticket-interactions.module';
+import { UsersModule } from '../users/users.module';
 
 @Module({
   imports: [
@@ -21,6 +22,7 @@ import { TicketInteractionsModule } from '../ticket-interactions/ticket-interact
     // NotificationsSchedulerService en lugar de inyección directa
     NotificationsModule,
     TicketInteractionsModule,
+    UsersModule,
   ],
   controllers: [TicketsController, HelpdesksController],
   providers: [TicketsService, HelpdesksService, TicketsGateway],

@@ -6,6 +6,7 @@ import { Company } from '../companies/entities/company.entity';
 import { CreateClientDto } from './dto/create-client.dto';
 import { UpdateClientDto, UpdateClientStatusDto } from './dto/update-client.dto';
 import { PhoneUtils } from '../common/utils/phone.utils';
+import { UsersService } from '../users/users.service';
 
 
 @Injectable()
@@ -16,6 +17,7 @@ export class ClientsService {
     private readonly clientRepository: Repository<Client>,
     @InjectRepository(Company)
     private readonly companyRepository: Repository<Company>,
+    private readonly usersService: UsersService,
   ) {}
 
   /**
@@ -48,6 +50,10 @@ export class ClientsService {
   }
 
   async create(createClientDto: CreateClientDto): Promise<Client> {
+    if (createClientDto.ejecutivo_id) {
+      await this.usersService.assertActiveUser(createClientDto.ejecutivo_id);
+    }
+
     let companyId = createClientDto.companyId;
 
     // Si no tiene companyId pero tiene texto libre en empresa, creamos la empresa
@@ -104,6 +110,13 @@ export class ClientsService {
   }
 
   async update(id: string, updateClientDto: UpdateClientDto): Promise<Client> {
+    if (updateClientDto.ejecutivo_id) {
+      const existing = await this.findOne(id);
+      if (updateClientDto.ejecutivo_id !== existing.ejecutivo_id) {
+        await this.usersService.assertActiveUser(updateClientDto.ejecutivo_id);
+      }
+    }
+
     let companyId = updateClientDto.companyId;
 
     // Si no tiene companyId pero tiene texto libre en empresa, creamos la empresa

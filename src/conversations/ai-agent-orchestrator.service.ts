@@ -19,6 +19,7 @@ import { AiAgentToolsHandlerService } from './ai-agent-tools-handler.service';
 import { CONVERSATION_EVENTS } from '../common/events/conversation.events';
 import { AI_AGENT_TOOL_SCHEMAS } from './dto/ai-agent-tools.schema';
 import { SaveSubAgentDto } from './dto/ai-config.dto';
+import { UsersService } from '../users/users.service';
 
 export const AgentStateAnnotation = Annotation.Root({
   messages: Annotation<any[]>({
@@ -73,6 +74,7 @@ export class AiAgentOrchestratorService {
     private readonly tenantConcurrency: TenantConcurrencyService,
     private readonly toolsHandler: AiAgentToolsHandlerService,
     private readonly eventEmitter: EventEmitter2,
+    private readonly usersService: UsersService,
   ) {}
 
   // ─── Config Management ────────────────────────────────────────────────────
@@ -253,6 +255,9 @@ export class AiAgentOrchestratorService {
     }
 
     let existing = await this.aiAgentConfigRepository.findOne({ where: {} });
+    if (data.defaultUserId && data.defaultUserId !== existing?.defaultUserId) {
+      await this.usersService.assertActiveUser(data.defaultUserId);
+    }
     if (!existing) {
       existing = this.aiAgentConfigRepository.create({
         isActive: data.isActive ?? true,

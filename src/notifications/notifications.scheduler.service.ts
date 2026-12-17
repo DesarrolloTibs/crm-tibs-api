@@ -24,6 +24,7 @@ import { NotificationsService } from './notifications.service';
 export class NotificationsSchedulerService implements OnModuleInit {
   private readonly logger = new Logger('NotificationsSchedulerService');
   private readonly CRON_JOB_NAME = 'unattended_tickets_alert';
+  private readonly INTERVAL_JOB_NAME = 'unattended_tickets_alert_interval';
 
   constructor(
     @InjectRepository(Reminder)
@@ -147,6 +148,7 @@ export class NotificationsSchedulerService implements OnModuleInit {
         'activity',
         'activity.user',
         'activity.opportunity',
+        'activity.opportunity.ejecutivo',
         'activity.opportunity.cliente',
         'activity.opportunity.company',
         'activity.opportunity.company.contacts',
@@ -168,8 +170,11 @@ export class NotificationsSchedulerService implements OnModuleInit {
     for (const rem of pendingReminders) {
       // Notificar al ejecutivo de la oportunidad, o en su defecto al creador de la actividad
       const userId = rem.activity?.opportunity?.ejecutivo_id || rem.activity?.userId;
-      if (!userId) {
-        this.logger.debug(`Omitiendo recordatorio "${rem.title}" (${rem.id}): No hay usuario asignado.`);
+      const targetUser = rem.activity?.opportunity?.ejecutivo_id
+        ? rem.activity.opportunity.ejecutivo
+        : rem.activity?.user;
+      if (!userId || (targetUser && targetUser.isActive === false)) {
+        this.logger.debug(`Omitiendo recordatorio "${rem.title}" (${rem.id}): Usuario sin asignar o inactivo.`);
         rem.notified = true;
         await this.reminderRepository.save(rem);
         continue;
@@ -212,7 +217,7 @@ export class NotificationsSchedulerService implements OnModuleInit {
       const now = new Date();
       for (const opp of opportunities) {
         if (!opp.stage || !opp.stage.intmaxdays || opp.stage.intmaxdays <= 0) continue;
-        if (!opp.stage_entered_at || !opp.ejecutivo_id) continue; // Si no tiene ejecutivo asignado, no notifica a nadie
+        if (!opp.stage_entered_at || !opp.ejecutivo_id || !opp.ejecutivo || opp.ejecutivo.isActive === false) continue;
 
         const diffDays = Math.floor((now.getTime() - new Date(opp.stage_entered_at).getTime()) / (1000 * 60 * 60 * 24));
         if (diffDays > opp.stage.intmaxdays) {
@@ -421,66 +426,65 @@ export class NotificationsSchedulerService implements OnModuleInit {
       this.logger.warn('No se pudo leer helpdesk_cron_config. Usando valor por defecto (09:00 diario).');
     }
 
-    // Calcular la expresión cron
-    let cronExpression: string;
-    if (!config || config.cron_mode === 'fixed') {
-      const time = config?.cron_time ?? '09:00';
-      const [hour, minute] = time.split(':').map(Number);
-      cronExpression = `${minute ?? 0} ${hour ?? 9} * * *`;
-      this.logger.log(`Cron de tickets desatendidos: FIJO a las ${time} (${cronExpression})`);
-    } else {
-      // Modo intervalo: convertir a expresión cron
-      const hours = config.cron_interval_hours ?? 0;
-      const minutes = config.cron_interval_minutes ?? 0;
-
-      if (hours === 0 && minutes > 0) {
-        cronExpression = `*/${minutes} * * * *`;
-      } else if (hours > 0 && minutes === 0) {
-        cronExpression = `0 */${hours} * * *`;
-      } else if (hours > 0 && minutes > 0) {
-        // Intervalo mixto: ejecutar cada (hours*60 + minutes) minutos
-        const totalMinutes = hours * 60 + minutes;
-        cronExpression = `*/${totalMinutes} * * * *`;
-      } else {
-        // Fallback
-        cronExpression = `0 9 * * *`;
-      }
-      this.logger.log(`Cron de tickets desatendidos: INTERVALO cada ${hours}h ${minutes}min (${cronExpression})`);
-    }
-
-    // Eliminar el job anterior si existe
+    // Eliminar jobs anteriores si existen
     try {
       this.schedulerRegistry.deleteCronJob(this.CRON_JOB_NAME);
       this.logger.log(`Cron job '${this.CRON_JOB_NAME}' anterior eliminado.`);
     } catch {
       // No existía, es la primera vez
     }
+    try {
+      this.schedulerRegistry.deleteInterval(this.INTERVAL_JOB_NAME);
+      this.logger.log(`Intervalo '${this.INTERVAL_JOB_NAME}' anterior eliminado.`);
+    } catch {
+      // No existía, es la primera vez
+    }
 
-    // Crear y registrar el nuevo job
+    const runUnattendedAndRedCheck = async () => {
+      this.logger.log('Iniciando verificación de tickets desatendidos y semáforos vencidos...');
+      try {
+        const schemas = await this.getActiveSchemas();
+        for (const schema of schemas) {
+          await TenantContextService.run({ tenantSchema: schema }, async () => {
+            try {
+              await this.checkUnattendedTickets();
+            } catch (error) {
+              this.logger.error(`Error verificando tickets desatendidos (Esquema: ${schema}):`, error);
+            }
+            try {
+              await this.checkRedOpportunities();
+            } catch (error) {
+              this.logger.error(`Error verificando semáforos vencidos (Esquema: ${schema}):`, error);
+            }
+          });
+        }
+      } catch (error) {
+        this.logger.error('Error general durante la verificación de tickets y semáforos:', error);
+      }
+    };
+
+    const totalIntervalMinutes =
+      config?.cron_mode === 'interval'
+        ? (config.cron_interval_hours ?? 0) * 60 + (config.cron_interval_minutes ?? 0)
+        : 0;
+
+    if (config?.cron_mode === 'interval' && totalIntervalMinutes > 0) {
+      // Evita expresiones cron inválidas como */90 cuando hay horas y minutos combinados
+      const intervalMs = Math.min(totalIntervalMinutes * 60_000, 2_147_483_647);
+      const interval = setInterval(() => void runUnattendedAndRedCheck(), intervalMs);
+      this.schedulerRegistry.addInterval(this.INTERVAL_JOB_NAME, interval);
+      this.logger.log(`Intervalo '${this.INTERVAL_JOB_NAME}' registrado cada ${totalIntervalMinutes} min.`);
+      return;
+    }
+
+    const time = config?.cron_mode === 'fixed' ? (config.cron_time ?? '09:00') : '09:00';
+    const [hour, minute] = time.split(':').map(Number);
+    const cronExpression = `${minute ?? 0} ${hour ?? 9} * * *`;
+    this.logger.log(`Cron de tickets desatendidos: FIJO a las ${time} (${cronExpression})`);
+
     const job = new CronJob(
       cronExpression,
-      async () => {
-        this.logger.log('Iniciando verificación de tickets desatendidos y semáforos vencidos (cron dinámico)...');
-        try {
-          const schemas = await this.getActiveSchemas();
-          for (const schema of schemas) {
-            await TenantContextService.run({ tenantSchema: schema }, async () => {
-              try {
-                await this.checkUnattendedTickets();
-              } catch (error) {
-                this.logger.error(`Error verificando tickets desatendidos (Esquema: ${schema}):`, error);
-              }
-              try {
-                await this.checkRedOpportunities();
-              } catch (error) {
-                this.logger.error(`Error verificando semáforos vencidos (Esquema: ${schema}):`, error);
-              }
-            });
-          }
-        } catch (error) {
-          this.logger.error('Error general durante la verificación de tickets y semáforos:', error);
-        }
-      },
+      runUnattendedAndRedCheck,
       null,
       true,
       timeZone,

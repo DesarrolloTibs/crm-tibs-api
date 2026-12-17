@@ -62,7 +62,8 @@ export class UsersController {
 
   @Get()
   @ApiOkResponse({ description: 'Lista de todos los usuarios.', type: [User] })
-  findAll(): Promise<User[]> {
+  findAll(@GetUser() currentUser: User): Promise<User[]> {
+    this.ensureAdminOrSuperAdmin(currentUser);
     return this.usersService.findAll();
   }
 

@@ -290,6 +290,7 @@ describe('Bloque 3 - AI Tools Zod, Sub-Agents, Channels, WebChat, RAG & Calendar
         {} as any,
         {} as any,
         {} as any,
+        { assertActiveUser: jest.fn() } as any,
       );
 
       await expect(orch.saveSubAgent({ key: 'comercial', name: 'Comercial' })).rejects.toThrow(ConflictException);
